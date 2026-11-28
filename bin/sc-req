@@ -1,0 +1,472 @@
+#!/bin/bash
+# sc-req — sc-spawner（常駐 LaunchDaemon）にセッション起動を依頼するクライアント。
+# launcher の Claude Bash ツールはこれを使う（sc new は刈り取られるため直接叩けない）。
+#
+# Usage:
+#   sc-req <name> [--auto] [--suffix <yyy>] [dir]    requests/ に依頼を置き、起動を直接確認して返す
+#
+# 確認/終了は従来どおり sc ls / sc attach / sc kill。
+set -u
+
+WK_SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [ -h "$WK_SCRIPT_PATH" ]; do
+  WK_LINK_DIR="$(cd -P "$(dirname "$WK_SCRIPT_PATH")" && pwd)"
+  WK_LINK_TARGET="$(readlink "$WK_SCRIPT_PATH")"
+  case "$WK_LINK_TARGET" in
+    /*) WK_SCRIPT_PATH="$WK_LINK_TARGET" ;;
+    *)  WK_SCRIPT_PATH="$WK_LINK_DIR/$WK_LINK_TARGET" ;;
+  esac
+done
+WK_SCRIPT_DIR="$(cd -P "$(dirname "$WK_SCRIPT_PATH")" && pwd)"
+# shellcheck source=bin/wk-common.sh
+. "$WK_SCRIPT_DIR/wk-common.sh"
+
+# wk と同じ設定・解決規則で、spawner に渡す前に期待dirを確定する。
+wk_load_hub_config
+case "${1:-}" in ""|-h|--help) ;; *) wk_sandbox_preflight || exit 1 ;; esac
+wk_export_admission_config
+SCREEN=$(wk_find_screen) || { echo "sc-req: screen binary not found" >&2; exit 1; }
+export WK_SCREEN="$SCREEN"
+[ -z "${WK_SPAWN_BASE:-}" ] || export WK_SPAWN_BASE
+WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/wk}"
+PFX="wk-"
+LEGACY_PFX="rc-"
+CLA="${WK_CLAUDE_BIN:-$HOME/.local/bin/claude}"
+WK_PROJECTS_CONF="${WK_PROJECTS_CONF:-$WK_CONF_DIR/projects.conf}"
+GH="${WK_PROJECTS_BASE:-$HOME/workspace/GitHub}"
+
+# Codex's durable daemon is its spawner; preserve argv (including spaced paths).
+export WK_PROJECTS_CONF WK_CONF_DIR
+[ -z "${WK_CODEX_BIN:-}" ] || export WK_CODEX_BIN
+[ -z "${WK_CODEX_STATE_DIR:-}" ] || export WK_CODEX_STATE_DIR
+[ -z "${WK_GEMINI_BIN:-}" ] || export WK_GEMINI_BIN
+[ -z "${WK_GEMINI_STATE_DIR:-}" ] || export WK_GEMINI_STATE_DIR
+[ -z "${WK_PROJECTS_BASE:-}" ] || export WK_PROJECTS_BASE
+# --prompt-file <file>: 依頼文の原文を初回指示として送る。ここで引数から取り除くので、
+# wk-codex.py・後段の引数解析・spawner(.req は1行TAB区切り)には一切流れない。
+# 名前が省略された場合に限り、依頼文を hints.conf(書式: 正規表現|プロジェクト名)で
+# 上から照合して起動先を決める。名前を明示した場合は従来どおり(手がかり判定をしない)。
+wk_req_prompt_file=""
+wk_req_hint_note=""
+wk_req_rest=()
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--prompt-file" ]; then
+    [ "$#" -ge 2 ] || { echo "FAIL - - --prompt-file の値がありません" >&2; exit 1; }
+    wk_req_prompt_file="$2"
+    shift 2
+  else
+    wk_req_rest+=("$1")
+    shift
+  fi
+done
+set -- ${wk_req_rest[@]+"${wk_req_rest[@]}"}
+if [ -n "$wk_req_prompt_file" ]; then
+  [ -f "$wk_req_prompt_file" ] && [ -r "$wk_req_prompt_file" ] || {
+    echo "FAIL - - --prompt-file を読めません: $wk_req_prompt_file" >&2; exit 1; }
+  case "${1:-}" in
+    ''|-*)
+      wk_resolve_prompt_hint "$WK_CONF_DIR/hints.conf" "$wk_req_prompt_file"
+      wk_req_hint_note="$WK_HINT_NOTE"
+      set -- "$WK_HINT_NAME" "$@"
+      ;;
+  esac
+fi
+
+agent_adapter=Codex
+adapter_out=$(python3 "$WK_SCRIPT_DIR/wk-codex.py" req "$@")
+codex_route_status=$?
+if [ "$codex_route_status" -eq 75 ]; then
+  # Gemini CLI のアダプタも 75 を返せば、Claude/agy の spawner 経路へ進む。
+  agent_adapter=Gemini
+  adapter_out=$(python3 "$WK_SCRIPT_DIR/wk-gemini.py" req "$@")
+  codex_route_status=$?
+fi
+[ -z "$adapter_out" ] || printf '%s\n' "$adapter_out"
+# 連番や --suffix で割り当てられた実際の名前は、アダプタの "OK <name> ..." 行が正本。
+adapter_name=$(printf '%s\n' "$adapter_out" | awk '$1 == "OK" { print $2; exit }')
+# Codex/Gemini は自前の起動経路で起動を終えるので spawner 経路には進まない。
+# 起動に成功していれば、初回指示はその場で sc cmd(--wait 0: 返答を待たず送達のみ)で送る。
+# 1回しか試さない: 送信後の失敗を再試行すると二重送信になるため。
+if [ -n "$wk_req_prompt_file" ] && [ "$codex_route_status" -ne 75 ]; then
+  if [ "$codex_route_status" -eq 0 ]; then
+    prompt_text=$(cat "$wk_req_prompt_file"; printf x)
+    prompt_text=${prompt_text%x}
+    prompt_rc=0
+    prompt_out=$("$WK_SCRIPT_DIR/sc" cmd "${adapter_name:-$1}" "$prompt_text" --wait 0 2>&1) || prompt_rc=$?
+    if [ "$prompt_rc" -ne 0 ]; then
+      echo "FAIL $1 - 初回指示の送達に失敗($agent_adapter): ${prompt_out//$'\n'/ }" >&2
+      exit 1
+    fi
+    echo "PROMPT ${adapter_name:-$1} ${prompt_out%%$'\n'*}" >&2
+  else
+    echo "WARN $agent_adapter の起動が失敗したため --prompt-file の初回指示は送っていません" >&2
+  fi
+fi
+[ "$codex_route_status" -eq 75 ] || exit "$codex_route_status"
+
+requested_name=${1:-}
+
+if [ "$requested_name" = "-h" ] || [ "$requested_name" = "--help" ]; then
+  cat <<'EOF'
+sc-req — sc-spawner（常駐 LaunchDaemon）にセッション起動を依頼するクライアント。
+launcher の Claude Bash ツールはこれを使う（sc new は刈り取られるため直接叩けない）。
+
+usage: sc-req <name> [--agent claude|codex|gemini|agy] [--auto] [--suffix <yyy>] [--resume <id>] [--fork] [--replace-sid] [--plain] [--model <name>] [--effort <level>] [--add-dir <dir>] [--config-dir <path>] [--prompt-file <file>] [dir]
+       sc-req --prompt-file <file> [...]   (名前省略: 依頼文を hints.conf で照合して起動先を決める)
+
+  <name>            base名なら sc ls の base-N とsid台帳の登録済み名を避けて次の名前を自動採番する。
+                    末尾が数字の名前（例: oc-3、既存のfoo2）はそのまま使う。
+  --suffix <yyy>    命名規則 xxx-n_yyy のyyy（用途サフィックス）を別引数で渡す。
+                    <name>-<N>_<yyy> として、既存の <name>-* から最大連番+1を採番する
+                    （例: sc-req demo --suffix cc -> demo-3_cc）。dir解決は<name>側の
+                    base部分だけでprojects.confのエイリアス照合を行う。yyyは英数字・
+                    _・-のみ(空文字・フラグのように見える値は拒否)。--exact-nameとは
+                    併用できない。
+  --agent <agent>   claude (default), codex, gemini or agy; projects.conf column 3 also selects it.
+  --effort <level>  agy: low|medium|high|xhigh|max
+  --add-dir <dir>   agy のワークスペースに追加するディレクトリ。複数指定可。
+  --auto            --dangerously-skip-permissions 付きで起動
+  --resume <id>     指定セッションIDで会話を復元
+  --fork            --resume と併用: 元IDを汚さず新IDへ分岐
+  --replace-sid     既存の別SID登録を、退避ファイルを作って明示的に置換する。
+  --plain           --remote-control を外してプレーン起動(電話ブリッジ無し)。
+                    --resume で保留中タスクありのセッションを復元すると
+                    --remote-control 併用時は即終了する既知の罠があるため、
+                    その回避に使う。復元後 sc cmd <name> /remote-control で
+                    後付けできる
+  --model <name>    claude --model へそのまま渡す(例: opus / sonnet / claude-opus-5-5)。
+                    未指定なら ~/.claude/settings.json の model に従う。指定は記録され
+                    sc restart / sc resume でも同じモデルで戻る
+  --config-dir <path>
+                    このセッションだけ ~/.claude の代わりに<path>を
+                    CLAUDE_CONFIG_DIRとして使う(別アカウント分離起動用)。
+                    恒常利用は ~/.config/wk/projects.conf の4フィールド目を推奨
+                    (起動時のsid stateへ記録され、sc restartにも引き継がれる)。README参照。
+  --prompt-file <file>
+                    ファイルの中身を一字も変えず初回指示として起動後に sc cmd で送る。
+                    名前を省略すると ~/.config/wk/hints.conf(正規表現|プロジェクト名、上から照合)
+                    で起動先を決める: 1件当たり->その名前 / 当たりなし->ws /
+                    複数プロジェクトに当たり->ws(候補を出力に並べる)。名前明示時は判定しない。
+  [dir]             起動先ディレクトリ（既定: cwd、要信頼済み）
+
+成功時は `OK <name> <dir> pid=<pid> [hint=...]` を1行で返す。
+EOF
+  exit 0
+fi
+
+wk_req_fail() { # $1=name $2=dir/- $3=reason [$4=補足(FAIL行の後に出す)]
+  printf 'FAIL %s %s %s\n' "$1" "$2" "$3" >&2
+  [ -z "${4:-}" ] || printf '%s\n' "$4" >&2
+  exit 1
+}
+
+# 自分のタイムアウトで諦める時の補足: 依頼が claim されたか、spawner は生きているか
+# (何を処理中か)、sc new の診断フォルダはどこか。spawner は直列処理なので、
+# 「未claim + spawner が別依頼を処理中」は前の起動待ちに塞がれていたことを示す。
+wk_req_spawner_state() {
+  local pid_file="$BASE/spawner.pid" current="$BASE/spawner.current" spawner_pid=""
+  local cur_id cur_name cur_start state
+  if [ -f "$pid_file" ]; then
+    IFS= read -r spawner_pid < "$pid_file" || true
+  fi
+  if [[ "$spawner_pid" =~ ^[0-9]+$ ]]; then
+    if kill -0 "$spawner_pid" 2>/dev/null; then
+      state="spawner=alive pid=$spawner_pid"
+    else
+      state="spawner=停止(spawner.pid の pid=$spawner_pid は存在しません)"
+    fi
+  else
+    # Darwin ps can escape only part of a multibyte argument. Match the ASCII
+    # executable name bytewise so awk can scan every process row.
+    spawner_pid=$(/bin/ps -axo pid=,command= 2>/dev/null | LC_ALL=C awk '/([w]k|[s]c)-spawner\.sh/ { print $1; exit }')
+    if [ -n "$spawner_pid" ]; then
+      state="spawner=alive pid=$spawner_pid (ps検出; spawner.pid なし)"
+    else
+      state="spawner=不明(spawner.pid なし・ps でも見つからず)"
+    fi
+  fi
+  if [ -f "$current" ]; then
+    IFS=$'\t' read -r cur_id cur_name cur_start < "$current" || true
+    if [[ "${cur_start:-}" =~ ^[0-9]+$ ]]; then
+      state="$state 処理中=id=$cur_id name=$cur_name 経過=$(( $(date +%s) - cur_start ))s"
+    fi
+  fi
+  printf '%s\n' "$state"
+}
+
+wk_req_timeout_detail() {
+  local claim diag
+  if [ -e "$REQ/$id.req" ]; then
+    claim="未claim(spawner が依頼をまだ拾っていない)"
+  else
+    claim="claim済み(spawner が sc new 実行中か、結果を書かずに終えた)"
+  fi
+  diag=$(wk_launch_diag_find_by_request "$id" 2>/dev/null) || diag=""
+  printf 'NOTE request=%s %s; %s; 診断=%s; spawner出力=%s\n' \
+    "$id" "$claim" "$(wk_req_spawner_state)" "${diag:-なし}" "$BASE/spawner-out/$id.out"
+}
+
+req_usage="usage: sc-req <name> [--agent claude|codex|gemini|agy] [--auto] [--suffix <yyy>] [--resume <id>] [--fork] [--replace-sid] [--plain] [--model <name>] [dir]"
+[ -z "$requested_name" ] && { echo "$req_usage" >&2; exit 1; }
+case "$requested_name" in
+  -*) echo "$req_usage" >&2; exit 1 ;;
+esac
+shift
+
+# sc new と同じ引数形から、確認に必要な明示dir・--suffix値だけを取り出す。
+# --suffix はここで消費して採番済み名に埋め込むため、spawner/wk newへは転送しない
+# （転送すると sc new 側の未知フラグ扱いになり extra_dir と誤認されるため）。
+extra_dir=""
+exact_name=""
+wk_req_suffix=""
+agent=""
+forward_args=()
+args=("$@")
+arg_index=0
+while [ "$arg_index" -lt "${#args[@]}" ]; do
+  arg="${args[$arg_index]}"
+  case "$arg" in
+    --auto|--continue|-c|--fork|--fork-session|--replace-sid|--plain)
+      forward_args+=("$arg") ;;
+    --exact-name)
+      exact_name=1
+      forward_args+=("$arg") ;;
+    --resume|-r|--config-dir|--agent|--effort|--add-dir)
+      forward_args+=("$arg")
+      arg_index=$((arg_index + 1))
+      [ "$arg_index" -lt "${#args[@]}" ] || wk_req_fail "$requested_name" "-" "$arg の値がありません"
+      [ "$arg" != --agent ] || agent="${args[$arg_index]}"
+      forward_args+=("${args[$arg_index]}")
+      ;;
+    --model)
+      arg_index=$((arg_index + 1))
+      [ "$arg_index" -lt "${#args[@]}" ] || wk_req_fail "$requested_name" "-" "--model の値がありません"
+      # spawner の .req は単語分割で sc new へ渡るため、依頼を作る前にここで弾く。
+      wk_model_name_valid "${args[$arg_index]}" \
+        || wk_req_fail "$requested_name" "-" "--model の値 '${args[$arg_index]}' が不正です(英数字・.・_・-のみ。例: opus, sonnet)"
+      forward_args+=(--model "${args[$arg_index]}")
+      ;;
+    --suffix)
+      arg_index=$((arg_index + 1))
+      [ "$arg_index" -lt "${#args[@]}" ] || wk_req_fail "$requested_name" "-" "--suffix の値がありません"
+      wk_req_suffix="${args[$arg_index]}"
+      # 値の妥当性はここで検証する(採番後まで放置すると、依頼作成→spawnerの
+      # 名前検証待ちを経てからのFAILになりtimeout相当の遅延が乗る)。
+      case "$wk_req_suffix" in
+        '')
+          wk_req_fail "$requested_name" "-" "--suffix の値が空です" ;;
+        -*)
+          # "--suffix --auto" のように次のフラグを値として飲み込む典型的な
+          # ミスを検出する。yyy自体がハイフンを含むのは許容するが(例: pr-review)、
+          # 先頭がハイフンの値は値指定忘れの可能性が高いため拒否する。
+          wk_req_fail "$requested_name" "-" "--suffix の値 '$wk_req_suffix' はフラグのように見えます(値の指定漏れではありませんか)" ;;
+        *[!A-Za-z0-9_-]*)
+          # sc-spawner.sh の name バリデーション(英数字・_・-のみ)と揃える。
+          # ここで検出しないと、依頼作成後にspawner側でFAIL bad-nameになるまで
+          # 待たされる。
+          wk_req_fail "$requested_name" "-" "--suffix の値 '$wk_req_suffix' に使用できない文字が含まれています(英数字・_・-のみ)" ;;
+      esac
+      ;;
+    -*)
+      wk_req_fail "$requested_name" "-" "未知のオプション: $arg" ;;
+    *)
+      extra_dir="$arg"
+      forward_args+=("$arg") ;;
+  esac
+  arg_index=$((arg_index + 1))
+done
+extra="${forward_args[*]:-}"
+
+# --exact-name(指定名をそのまま使う)と --suffix(採番して埋め込む)は目的が
+# 矛盾する。併用時にsuffixを無言で捨てると気付かれにくい事故になるため拒否する。
+if [ -n "$exact_name" ] && [ -n "$wk_req_suffix" ]; then
+  wk_req_fail "$requested_name" "-" "--exact-name と --suffix は併用できません"
+fi
+
+BASE="${WK_SPAWN_BASE:-$HOME/.local/share/wk-spawn}"
+SID_DIR="$HOME/.local/share/wk-spawn/sid"
+mkdir -p "$SID_DIR" 2>/dev/null || wk_req_fail "$requested_name" "-" "sid directoryを作成できません"
+base_lock_dir=""
+if [ -z "$exact_name" ]; then
+  if ! wk_sid_base_lock_acquire "$SID_DIR" "$requested_name"; then
+    wk_req_fail "$requested_name" "-" "name allocation lock failed: ${WK_SID_LOCK_ERROR:-busy or its base lock is unreadable; retry}"
+  fi
+  base_lock_dir="$WK_SID_BASE_LOCK_PATH"
+  trap 'wk_sid_lock_release "${base_lock_dir:-}" 2>/dev/null || true' EXIT
+  trap 'wk_sid_lock_release "${base_lock_dir:-}" 2>/dev/null || true; exit 1' HUP INT QUIT TERM
+fi
+if [ -n "$exact_name" ]; then name="$requested_name"; else name=$(wk_allocate_name "$requested_name" "$wk_req_suffix"); fi
+# dir解決には採番後の$nameではなく元の$requested_nameを使う。$requested_nameは
+# resolve_dirにとって曖昧さの無い既知のbaseそのものであり、"<base>-N_<yyy>"から
+# 逆算で境界を推測させる必要が無い。yyy自体やbase自体が"-数字_"に似た部分文字列を
+# 含むケースでは推測が別の実在alias/dirと衝突し得るため(2026-09 Codexレビューで
+# 3回目に検出)、既知の情報を使わずに推測させるのは避ける。exact_name指定時は
+# $name == $requested_nameなので挙動は変わらない。
+dir=$(resolve_dir "$requested_name" "$extra_dir" 2>/dev/null) || {
+  dir_hint=$(dir_candidates_hint "$requested_name")
+  [ -z "$dir_hint" ] || wk_req_fail "$name" "-" "dir解決失敗 (候補: $dir_hint)"
+  wk_req_fail "$name" "-" "dir解決失敗"
+}
+[ -n "$dir" ] && [ -d "$dir" ] || wk_req_fail "$name" "${extra_dir:-(auto)}" "dirが存在しません"
+if [ -z "$agent" ]; then
+  agent=$(wk_project_agent "$requested_name")
+  [ "$agent" != agy ] || forward_args+=(--agent agy)
+fi
+agent="${agent:-claude}"
+internal_args=()
+[ "$name" = "$requested_name" ] || internal_args+=(--base-name "$requested_name")
+[ -z "$base_lock_dir" ] || internal_args+=(--allocation-lock-held)
+[ "${WK_LIFECYCLE_LOCK_HELD:-0}" != 1 ] || internal_args+=(--lifecycle-lock-held)
+if [ "$agent" = agy ]; then
+  # The request remains one TAB-delimited line. Preserve argv boundaries for
+  # the cwd and repeatable --add-dir, including directories with spaces.
+  encoded_args=$(printf '%s\0' "${forward_args[@]+"${forward_args[@]}"}" \
+    "${internal_args[@]+"${internal_args[@]}"}" "$dir" | /usr/bin/base64 | tr -d '\r\n')
+  forward_extra="@argv-v1 $encoded_args"
+else
+  forward_extra="$extra"
+  if [ "$name" != "$requested_name" ]; then
+    forward_extra="--base-name $requested_name${extra:+ $extra}"
+  fi
+  [ -z "$base_lock_dir" ] || forward_extra="$forward_extra --allocation-lock-held"
+  [ "${WK_LIFECYCLE_LOCK_HELD:-0}" != 1 ] || forward_extra="$forward_extra --lifecycle-lock-held"
+fi
+
+REQ="$BASE/requests"; RES="$BASE/results"
+mkdir -p "$REQ" "$RES" 2>/dev/null || wk_req_fail "$name" "$dir" "request directoryを作成できません"
+
+id="req-ctx1-$$-${RANDOM}"
+request_active=0
+
+# .req の公開後は spawner が別プロセスで処理する。呼び出し元が中断・timeoutした
+# 場合でも、cancel marker と owner lease を残せば、spawner は sc new の直前に破棄できる。
+wk_req_cancel_pending() {
+  [ "${request_active:-0}" = 1 ] || return 0
+  [ -n "${REQ:-}" ] && [ -n "${id:-}" ] || return 0
+  : > "$REQ/$id.cancel" 2>/dev/null || true
+  rm -f "$REQ/$id.req" "$REQ/$id.req.tmp" 2>/dev/null || true
+}
+
+wk_req_release_base_lock() {
+  wk_sid_lock_release "${base_lock_dir:-}" 2>/dev/null || true
+  base_lock_dir=""
+}
+
+wk_req_interrupted() {
+  wk_req_cancel_pending
+  wk_req_release_base_lock
+  trap - EXIT
+  exit 1
+}
+
+trap 'wk_req_interrupted' HUP INT QUIT TERM
+trap 'wk_req_cancel_pending; wk_req_release_base_lock' EXIT
+
+# 2026-09: 以前はspawnerのresultだけを20秒待っていた。しかしspawnerは sc new の
+# dialog/SID/URL待機後にしかresultを書かないため、既にspawn成功していてもTIMEOUTになった。
+# resultを「wk newの最終確認済み」という同期点に限って使い、その後にscreen窓+配下Claude
+# cwdをもう一度直接確認する。ログgrepやscreen窓だけで成功とは判定しない。
+# sc new は新規 transcript の出現を既定180秒待つ。その窓は spawner の claim 待ち・
+# 起動確認(WK_LAUNCH_TIMEOUT_SEC 既定30秒)・ダイアログ監視(15秒)の後に始まるため、
+# ここは全段階の合計より長くしないと、sid 登録が成功する前に client 側が timeout し
+# --prompt-file を送らずに終わる。180+30+15 に claim 待ちの余裕を足して300秒。
+request_timeout="${WK_REQUEST_TIMEOUT_SEC:-300}"
+case "$request_timeout" in ''|*[!0-9]*) request_timeout=300;; esac
+request_deadline=$(( $(date +%s) + request_timeout ))
+
+owner="$REQ/$id.owner"
+owner_tmp="$owner.tmp"
+# lstartはPID再利用対策。kill -0だけではdeadline内にpidが別プロセスへ再利用された
+# ケースを見分けられない(sc-spawner.sh側でこれと突き合わせて判定する)。
+# LC_ALL=C TZ=UTCで固定するのは、呼出元とsc-spawner(LaunchAgent)のlocale/TZが
+# 食い違うとlstartの表示形式が変わり、生存中の同一pidを誤って再利用扱いする
+# 事故(Darwinのlstartはlocale依存の%c書式)を防ぐため。
+# ps自体が失敗した場合は空文字ではなく"unknown"を書き、sc-spawner側で
+# (旧形式でフィールドが無い場合の)スキップと区別してfail-closedにできるようにする。
+# psをsedへパイプすると(pipefail無しでは)psの非0終了がsedの終了statusに隠れ、
+# psが失敗しつつ何か出力した場合に成功扱いしてしまうため、ps自体の終了statusを
+# 直接確認する(sedへの整形は別コマンドに分離)。
+owner_start=$(LC_ALL=C TZ=UTC ps -o lstart= -p "$$" 2>/dev/null)
+if [ $? -ne 0 ]; then
+  owner_start="unknown"
+else
+  owner_start=$(printf '%s' "$owner_start" | sed 's/^ *//;s/ *$//')
+  [ -n "$owner_start" ] || owner_start="unknown"
+fi
+printf '%s\t%s\t%s\n' "$$" "$request_deadline" "$owner_start" > "$owner_tmp" || wk_req_fail "$name" "$dir" "request ownerを書き込めません"
+mv "$owner_tmp" "$owner" || {
+  rm -f "$owner_tmp"
+  wk_req_fail "$name" "$dir" "request ownerを確定できません"
+}
+
+# Publish context before the request becomes visible to the daemon.
+wk_caller_context --file "$REQ/$id.ctx" || {
+  rm -f "$REQ/$id.ctx" "$owner"
+  wk_req_fail "$name" "$dir" "caller contextを書き込めません"
+}
+printf '%s\t%s\n' "$name" "$forward_extra" > "$REQ/$id.req.tmp" || {
+  rm -f "$REQ/$id.req.tmp" "$REQ/$id.ctx" "$owner"
+  wk_req_fail "$name" "$dir" "requestを書き込めません"
+}
+request_active=1
+mv "$REQ/$id.req.tmp" "$REQ/$id.req" || {
+  request_active=0
+  rm -f "$REQ/$id.req.tmp" "$REQ/$id.ctx" "$owner"
+  wk_req_fail "$name" "$dir" "requestを確定できません"
+}
+while :; do
+  if [ -f "$RES/$id.result" ]; then
+    spawner_result=$(cat "$RES/$id.result")
+    rm -f "$RES/$id.result"
+    request_active=0
+    rm -f "$owner" "$REQ/$id.cancel"
+    case "$spawner_result" in
+      OK*)
+        if wk_wait_for_launch "$name" "$dir" "" "" "$agent"; then
+          printf 'OK %s %s pid=%s%s\n' "$name" "$dir" "$WK_LAUNCH_PID" "${wk_req_hint_note:+ $wk_req_hint_note}"
+          if [ -n "$wk_req_prompt_file" ]; then
+            # 末尾の改行も含め原文のまま渡す($(...)は末尾改行を落とすため番兵を付ける)。
+            prompt_text=$(cat "$wk_req_prompt_file"; printf x)
+            prompt_text=${prompt_text%x}
+            prompt_try=0
+            while :; do
+              prompt_rc=0
+              prompt_out=$("$WK_SCRIPT_DIR/sc" cmd "$name" "$prompt_text" 2>&1) || prompt_rc=$?
+              [ "$prompt_rc" -ne 0 ] || break
+              prompt_try=$((prompt_try + 1))
+              # 送信前に断られた場合(起動直後でcomposer未準備・busy)だけ再試行する。
+              # 送信後の失敗を再試行すると二重送信になるため、それ以外は即失敗にする。
+              case "$prompt_out" in
+                *REFUSED*|*"session busy"*) [ "$prompt_try" -lt 8 ] || break ;;
+                *) break ;;
+              esac
+              sleep 4
+            done
+            if [ "$prompt_rc" -ne 0 ]; then
+              echo "FAIL $name $dir 初回指示の送達に失敗: ${prompt_out//$'\n'/ }" >&2
+              exit 1
+            fi
+          fi
+          exit 0
+        fi
+        wk_req_fail "$name" "$dir" "$WK_LAUNCH_VERIFY_REASON"
+        ;;
+      *)
+        spawner_reason="${spawner_result//$'\n'/ }"
+        case "$spawner_reason" in
+          *' - limit: '*) printf '%s\n' "$spawner_reason" >&2; exit 3 ;;
+        esac
+        wk_req_fail "$name" "$dir" "spawner失敗: $spawner_reason"
+        ;;
+    esac
+  fi
+  if [ "$(date +%s)" -ge "$request_deadline" ]; then
+    # 諦める前に、依頼がどこで止まっていたかを確定する(EXIT trap が .req を取り下げる前)。
+    timeout_detail=$(wk_req_timeout_detail)
+    if wk_wait_for_launch "$name" "$dir" 0 0 "$agent"; then
+      wk_req_fail "$name" "$dir" "タイムアウト: spawner完了応答なし（screen/cwd確認済み）" "$timeout_detail"
+    fi
+    wk_req_fail "$name" "$dir" "$WK_LAUNCH_VERIFY_REASON" "$timeout_detail"
+  fi
+  sleep "${WK_REQUEST_POLL_INTERVAL_SEC:-0.25}"
+done

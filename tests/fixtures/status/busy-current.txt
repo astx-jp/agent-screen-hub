@@ -1,0 +1,11 @@
+  Bash(for s in project-b-6 project-b-7; do ...)
+  ⎿  --- project-b-6 ---
+     (56s)
+     (ctrl+b to run in background)
+
+· Example — Comprehensive digital security solutions to…… (4m 55s)
+
+──────────────────────────────────────────────────────────────────────── demo-2 ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · 1 monitor · ← 2 agents · 1 feedback draft           /rc

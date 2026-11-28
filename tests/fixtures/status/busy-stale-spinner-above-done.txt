@@ -1,0 +1,7 @@
+✻ Calculating… (5m 39s · ↓ 21.tokens)
+  ⎿  Tip: Hit shift+tab to cycle between manual mode, auto-accept edit mode, and
+✻ Cooked for 5m 40s · done 7:04
+
+──────────────────────────────────────────────────────────────────── session-inv-873 ─
+❯
+────────────────────────────────────────────────────────────────────────────────

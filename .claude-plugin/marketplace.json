@@ -1,0 +1,15 @@
+{
+  "name": "agent-screen-hub",
+  "owner": {
+    "name": "astx-jp"
+  },
+  "plugins": [
+    {
+      "name": "agent-screen-hub",
+      "source": "./plugins/agent-screen-hub"
+    }
+  ],
+  "metadata": {
+    "description": "Skills for agent screen hub sessions."
+  }
+}

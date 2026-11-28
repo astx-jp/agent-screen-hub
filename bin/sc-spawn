@@ -1,0 +1,135 @@
+#!/bin/bash
+# sc-spawn — launcher の Claude Bash ツールから wk セッションを「刈り取られずに」起動する。
+#
+# 背景: launcher 常駐セッションの Claude Code Bash ツールは、二重 fork で孤児化した
+# プロセスを即 kill する。そのため Bash から直接 `sc new` を叩くと screen が即死し
+# 必ず FAILED to start になる（2026-06-14 切り分け済み）。
+# 対策: 起動を launchd（gui ドメイン）に委譲する。launchd 配下なら刈り取りツリー外で
+# screen がデーモン化でき、AbandonProcessGroup=true で launchd 側の道連れ kill も防ぐ。
+#
+# Usage:
+#   sc-spawn <name> [--auto] [dir]   launchd 経由で sc new <name> を起動（生存する）
+#
+# 通常の確認/終了は従来どおり `sc ls` / `sc attach` / `sc kill` を使う。
+set -u
+WK_SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [ -h "$WK_SCRIPT_PATH" ]; do
+  WK_LINK_DIR="$(cd -P "$(dirname "$WK_SCRIPT_PATH")" && pwd)"
+  WK_LINK_TARGET="$(readlink "$WK_SCRIPT_PATH")"
+  case "$WK_LINK_TARGET" in
+    /*) WK_SCRIPT_PATH="$WK_LINK_TARGET" ;;
+    *)  WK_SCRIPT_PATH="$WK_LINK_DIR/$WK_LINK_TARGET" ;;
+  esac
+done
+WK_SCRIPT_DIR="$(cd -P "$(dirname "$WK_SCRIPT_PATH")" && pwd)"
+# shellcheck source=bin/wk-common.sh
+. "$WK_SCRIPT_DIR/wk-common.sh"
+
+wk_load_hub_config
+WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/wk}"
+PFX="wk-"
+LEGACY_PFX="rc-"
+SCREEN=$(wk_find_screen) || { echo "sc-spawn: screen binary not found" >&2; exit 1; }
+LAUNCHCTL_BIN="${WK_LAUNCHCTL_BIN:-$(command -v launchctl)}"
+[ -n "$LAUNCHCTL_BIN" ] && [ -x "$LAUNCHCTL_BIN" ] \
+  || { echo "sc-spawn: launchctl binary not found" >&2; exit 1; }
+
+requested_name=${1:-}
+[ -z "$requested_name" ] && { echo "usage: sc-spawn <name> [--auto] [dir]"; exit 1; }
+shift
+extra="$*"
+SPAWN_BASE="${WK_SPAWN_BASE:-$HOME/.local/share/wk-spawn}"
+SID_DIR="$SPAWN_BASE/sid"
+mkdir -p "$SID_DIR" || { echo "sc-spawn: sid directory unavailable" >&2; exit 1; }
+if ! wk_sid_base_lock_acquire "$SID_DIR" "$requested_name"; then
+  echo "sc-spawn: name allocation lock failed: ${WK_SID_LOCK_ERROR:-busy or its base lock is unreadable}" >&2
+  exit 1
+fi
+base_lock_dir="$WK_SID_BASE_LOCK_PATH"
+trap 'wk_sid_lock_release "$base_lock_dir"' EXIT
+trap 'wk_sid_lock_release "$base_lock_dir"; exit 1' HUP INT QUIT TERM
+name=$(wk_allocate_name "$requested_name")
+forward_extra="$extra"
+if [ "$name" != "$requested_name" ]; then
+  forward_extra="--base-name $requested_name"
+  [ -z "$extra" ] || forward_extra="$forward_extra $extra"
+fi
+forward_extra="$forward_extra --allocation-lock-held"
+
+WK="$HOME/.local/bin/sc"
+[ -x "$WK" ] || WK="$HOME/.local/bin/wk"
+[ -x "$WK" ] || WK="$WK_SCRIPT_DIR/sc"
+UID_=$(id -u)
+LABEL="sc-spawn-$name"
+# plist と launchd ジョブのログは /tmp 直下ではなく wk の一時領域(wk_tmp_dir)に置く。
+# ログは spawner.log の detail-log から参照されるため、sc new/archive の期限掃除
+# (WK_SCRATCH_RETENTION_DAYS、既定7日)までは残る。
+SPAWN_TMP=$(wk_tmp_dir)
+wk_ensure_private_dir "$SPAWN_TMP" || { echo "sc-spawn: temp directory unavailable: $SPAWN_TMP" >&2; exit 1; }
+PL="$SPAWN_TMP/$LABEL.plist"
+LOG="$SPAWN_TMP/$LABEL.log"
+SPAWNER_LOG="$SPAWN_BASE/spawner.log"
+mkdir -p "$SPAWN_BASE" || { echo "sc-spawn: log directory unavailable" >&2; exit 1; }
+chmod 700 "$SPAWN_BASE" 2>/dev/null || true
+
+# 既に生きてれば何もしない
+if "$SCREEN" -ls 2>/dev/null | grep -q "\.wk-$name[[:space:]]"; then
+  echo "already running: wk-$name"; exit 0
+fi
+
+CONTEXT_FILE="$SPAWN_TMP/$LABEL-$$-$RANDOM.ctx"
+wk_caller_context --file "$CONTEXT_FILE" || { echo "sc-spawn: cannot save caller context" >&2; exit 1; }
+
+cat > "$PL" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-lc</string>
+    <string>WK_SPAWN_CONTEXT_FILE='$CONTEXT_FILE' '$WK' new '$name' $forward_extra; rc=\$?; rm -f '$CONTEXT_FILE'; if [ "\$rc" -eq 0 ]; then status=SID-REGISTERED; else status=SID-REGISTRATION-FAILED; fi; printf '[%s] source=sc-spawn name=%s status=%s exit=%s detail-log=%s\n' "\$(date '+%F %T')" '$name' "\$status" "\$rc" '$LOG' >> '$SPAWNER_LOG'; '$LAUNCHCTL_BIN' bootout 'gui/$UID_/$LABEL'; exit "\$rc"</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>AbandonProcessGroup</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>$HOME</string>
+    <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>TERM</key><string>xterm-256color</string>
+  </dict>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+PLIST
+
+rm -f "$LOG"
+"$LAUNCHCTL_BIN" bootout "gui/$UID_/$LABEL" 2>/dev/null
+"$LAUNCHCTL_BIN" bootstrap "gui/$UID_" "$PL" || { rm -f "$CONTEXT_FILE"; echo "bootstrap failed"; exit 1; }
+
+# screen が立つまで待つ（最大8秒）
+ok=""
+for _ in $(seq 1 16); do
+  if "$SCREEN" -ls 2>/dev/null | grep -q "\.wk-$name[[:space:]]"; then ok=1; break; fi
+  sleep 0.5
+done
+
+# screen確認後もwk newはsid登録のため最大180秒(WK_SID_DETECT_TIMEOUT_SEC)動く。ジョブ自身が結果を記録してから
+# bootoutする。screenが立たなかった場合だけ、待機側から先に回収する。
+[ -z "$ok" ] && "$LAUNCHCTL_BIN" bootout "gui/$UID_/$LABEL" 2>/dev/null
+[ -n "$ok" ] || rm -f "$CONTEXT_FILE"
+rm -f "$PL"
+
+if [ -n "$ok" ]; then
+  echo "screen started: wk-$name (via launchd; sid registration pending, see $SPAWNER_LOG)"
+  sed -n '1,5p' "$LOG" 2>/dev/null || true
+else
+  printf '[%s] source=sc-spawn name=%s status=SCREEN-NOT-STARTED detail-log=%s\n' \
+    "$(date '+%F %T')" "$name" "$LOG" >> "$SPAWNER_LOG"
+  echo "FAILED: wk-$name は立ち上がらなかった"
+  echo "--- log ---"; cat "$LOG" 2>/dev/null
+  exit 1
+fi

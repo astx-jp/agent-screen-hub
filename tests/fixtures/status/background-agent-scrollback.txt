@@ -1,0 +1,23 @@
+✻ Waiting for 1 background agent to finish
+◯ researcher  Reading example_function in example_module… 10m 43s · ↓ 43.7k tokens
+old viewport line 01
+old viewport line 02
+old viewport line 03
+old viewport line 04
+old viewport line 05
+old viewport line 06
+old viewport line 07
+old viewport line 08
+old viewport line 09
+old viewport line 10
+old viewport line 11
+old viewport line 12
+old viewport line 13
+old viewport line 14
+old viewport line 15
+old viewport line 16
+old viewport line 17
+──────────────────────────────────────────────────────────────────────────────
+❯
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · ← for agents                                      /rc

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.sc-spawner</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__WK_BIN_DIR__/sc-spawner.sh</string>
+    </array>
+
+    <!-- User LaunchAgent: ログイン中ずっと常駐し requests/ を監視する。sudo 不要。
+         （完全 pre-login で動かしたい場合のみ system LaunchDaemon 版に格上げ） -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>WorkingDirectory</key>
+    <string>__WK_WORKDIR__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__WK_HOME__</string>
+        <key>PATH</key>
+        <string>__WK_BIN_DIR__:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>TERM</key>
+        <string>xterm-256color</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__WK_HOME__/.local/share/wk-spawn/daemon.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__WK_HOME__/.local/share/wk-spawn/daemon.err.log</string>
+</dict>
+</plist>

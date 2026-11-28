@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.sc-spawner-system</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__WK_BIN_DIR__/sc-spawner.sh</string>
+    </array>
+
+    <!-- System LaunchDaemon版(/Library/LaunchDaemons、root:wheel 644、
+         `sudo launchctl bootstrap system <path>` で読み込む)。GUIログイン前でも
+         動く一方、UserNameを指定してもAquaセッションは持たない。claudeの
+         資格情報読込はKeychain優先で、Keychainアクセス自体は`managername=Aqua`の
+         launchd(gui/<uid> LaunchAgent)で確認済み。system domainにそのAquaの
+         前提が無いため、このdaemon配下で新規に起動したclaudeがKeychainへ
+         到達できず未ログイン扱いになる可能性がある(未検証、要実機確認)。
+         導入後は必ず `sc new` 相当の動作を1件試し、認証エラーが出ないか
+         daemon.err.logで確認すること。GUIログイン中だけで足りるなら
+         com.example.sc-spawner.plist.template(user LaunchAgent, sudo不要、
+         Aquaセッションあり)を使う方が単純で安全。 -->
+    <key>UserName</key>
+    <string>__WK_USER__</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>WorkingDirectory</key>
+    <string>__WK_WORKDIR__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__WK_HOME__</string>
+        <key>PATH</key>
+        <string>__WK_BIN_DIR__:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>TERM</key>
+        <string>xterm-256color</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__WK_HOME__/.local/share/wk-spawn/daemon.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__WK_HOME__/.local/share/wk-spawn/daemon.err.log</string>
+</dict>
+</plist>

@@ -1,0 +1,24 @@
+──── test-max-lines ────
+❯ first line of a maximum-length wrapped draft
+  continuation row 1 of the wrapped draft body
+  continuation row 2 of the wrapped draft body
+  continuation row 3 of the wrapped draft body
+  continuation row 4 of the wrapped draft body
+  continuation row 5 of the wrapped draft body
+  continuation row 6 of the wrapped draft body
+  continuation row 7 of the wrapped draft body
+  continuation row 8 of the wrapped draft body
+  continuation row 9 of the wrapped draft body
+  continuation row 10 of the wrapped draft body
+  continuation row 11 of the wrapped draft body
+  continuation row 12 of the wrapped draft body
+  continuation row 13 of the wrapped draft body
+  continuation row 14 of the wrapped draft body
+  continuation row 15 of the wrapped draft body
+  continuation row 16 of the wrapped draft body
+  continuation row 17 of the wrapped draft body
+  continuation row 18 of the wrapped draft body
+  continuation row 19 of the wrapped draft body
+  continuation row 20 of the wrapped draft body
+────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents                      /rc

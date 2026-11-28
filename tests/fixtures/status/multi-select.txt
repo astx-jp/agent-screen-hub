@@ -1,0 +1,7 @@
+Select the checks to run
+
+  ☑ Unit tests
+❯ ☐ Integration tests
+    Submit
+
+Space to toggle · Enter to submit · Esc to cancel

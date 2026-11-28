@@ -1,0 +1,7 @@
+⏺ I finished the previous task.
+
+────────────────────────────────────────────────────────────────── project-b-8 ─
+❯ Please inspect the remaining files and
+  write a short report
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents                      /rc

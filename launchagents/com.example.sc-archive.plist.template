@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.sc-archive</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-lc</string>
+        <string>__LOCAL_BIN__/sc archive --apply</string>
+    </array>
+
+    <!-- 週1(604800秒)。RunAtLoadはfalse(ロード直後の起動抑止。claude-auth-healthcheckに倣う)。
+         wk archive --apply はWK_ARCHIVE_IDLE_DAYS(既定7日)より非活動なセッションのみを
+         要約保存(soft kill)する。WK_ARCHIVE_EXCLUDEで常駐入口セッション(launcher等)を除外。 -->
+    <key>StartInterval</key>
+    <integer>604800</integer>
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>WorkingDirectory</key>
+    <string>__HOME__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>__LOCAL_BIN__:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>WK_ARCHIVE_EXCLUDE</key>
+        <string>launcher</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/.local/state/wk-archive/launchd-stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.local/state/wk-archive/launchd-stderr.log</string>
+</dict>
+</plist>

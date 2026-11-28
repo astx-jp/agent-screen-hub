@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.sc-stale-sweep</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-lc</string>
+        <string>__LOCAL_BIN__/sc stale --probe --apply; rc=$?; __LOCAL_BIN__/sc rc-archive --apply; exit $rc</string>
+    </array>
+
+    <!-- GUI再ログイン直後(RunAtLoad)と、その後15分ごとに旧世代窓を検知する。
+         idleの旧世代窓だけ wk restart し、作業中の窓は表示のみ(次回以降のidleを待つ)。
+         これは gui/<uid> ドメインの LaunchAgent なので、常に「今の」ログイン世代で動く。
+         WK_STALE_EXCLUDE="name1,name2" で自動入れ替えから除外する論理名を指定できる。
+         同じ間隔で `wk rc-archive` の apply 実行も行い、SessionEnd を出さずに終わった
+         Remote Control セッションを claude.ai 側でアーカイブする(WK_RC_ARCHIVE=0 で無効化)。 -->
+    <key>StartInterval</key>
+    <integer>900</integer>
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>WorkingDirectory</key>
+    <string>__HOME__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>__LOCAL_BIN__:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>WK_STALE_EXCLUDE</key>
+        <string>launcher</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/.local/state/wk-stale-sweep/launchd-stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.local/state/wk-stale-sweep/launchd-stderr.log</string>
+</dict>
+</plist>

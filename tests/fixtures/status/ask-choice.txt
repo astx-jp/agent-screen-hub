@@ -1,0 +1,7 @@
+Which deployment target should I use?
+
+❯ 1. Staging (Recommended)
+  2. Production
+  3. Type something.
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

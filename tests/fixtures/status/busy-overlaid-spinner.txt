@@ -1,0 +1,11 @@
+⏺ このセッション内で実際に編集したファイルを確認します。記憶では、今回私が触ったons, and performance.… (11m
+  のは example-project リポジトリのファイルと
+  配下のメモリファイル（project-aの作業ツリー外）だけで、project-a
+⏺ Bash(git status --short | wc -l)
+
+──────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────
+  ad· Example — Expert-led online courses deliver in-demand career…          /rc
+  ctx 193.1k/1.0M (19%) · 残り 806k
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents

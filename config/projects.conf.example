@@ -1,0 +1,44 @@
+# ~/.config/wk/projects.conf — wk のプロジェクト名→ディレクトリ対応表。
+#
+# 書式: 1行1エントリ、`|` 区切り5フィールド(agent/config_dir/allowed_dirsは省略可)。
+#   names|dir|agent|config_dir|allowed_dirs
+#
+#   names       `wk new <name>` で使う呼び名。カンマ区切りで複数エイリアスを1行にまとめられる。
+#               同じdirの別名は、dir解決失敗時の候補表示で1件に集約される。
+#   dir         起動先の絶対パス。
+#   agent       省略可。claude、codex、gemini、agy から起動するエージェントを選ぶ。
+#               gemini は API キーを使う Gemini CLI。agy は Google ログイン済みの Antigravity CLI。
+#               CLI の --agent 指定が優先する。
+#               省略時は "claude" 扱い。
+#   config_dir  Claude 専用、省略可。このセッション名で起動する際、$HOME/.claude の代わりに使う
+#               CLAUDE_CONFIG_DIR(credentials/settings/projectsを丸ごと差し替え)。
+#               複数のClaude.aiアカウントを同一マシンで使い分けたい時に使う。
+#               事前にそのディレクトリで通常の対話ログイン(claude setup-tokenではなく
+#               フルスコープのOAuthログイン)を済ませておくこと。README「複数アカウント」
+#               参照。`wk new <name> --config-dir <path>` でCLI側から都度指定も可能だが、
+#               `wk restart` はCLIフラグを引き継がないため、恒常的に使うならここに書くこと。
+#   allowed_dirs 省略可。config_dirを使うセッションだけに効く誤起動防止フィルタ。
+#               カンマ区切りglob。起動先の絶対パスを"/"で分割した各要素のどれかが
+#               1つでも一致すれば許可、どれにも一致しなければ起動を拒否する
+#               (例: "myapp*" は .../myapp 本体・.../myapp-pj31 兄弟dir・
+#               .../myapp/.claude/worktrees/xxx ネストworktreeを1パターンでまとめて許可)。
+#               config_dirが空のエントリ(=主アカウント)には適用されない。
+#               README「起動先ディレクトリの制限」参照。
+#
+# `#` で始まる行、空行は無視される。
+# 対応表に無い名前は $WK_PROJECTS_BASE/<name> (既定: ~/workspace/GitHub/<name>) を
+# ディレクトリとして直接試す(存在すればそれを使う)フォールバックがある。
+#
+# 実データ(本物のプロジェクト名・パス)はこのリポジトリにコミットしない。
+# このファイルを ~/.config/wk/projects.conf にコピーして書き換えること
+# (install.sh が未生成時に自動でコピーする)。
+
+# --- 例 ---------------------------------------------------------------
+# myapp|/Users/you/workspace/GitHub/myapp|claude
+# research|/Users/you/workspace/GitHub/research|agy
+# blog,blog-articles|/Users/you/workspace/GitHub/blog-articles
+# project-a,demo,project-b|/Users/you/workspace/GitHub/project-a|claude
+# infra|/Users/you/workspace/infra-tools|claude
+# sandbox|/Users/you/workspace/GitHub/sandbox|codex
+# review-g|/Users/you/workspace/GitHub/myapp|gemini
+# work-acct2|/Users/you/workspace/GitHub/myapp|claude|/Users/you/.claude-work-acct2|myapp*,myapp-tools*

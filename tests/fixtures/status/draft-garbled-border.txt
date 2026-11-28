@@ -1,0 +1,27 @@
+⏺ I finished the previous task.
+
+────────────────────────────────────────────────────────────────── project-b-8 ─
+❯ hello
+##garbled-border-row-does-not-match##
+line below composer 01
+line below composer 02
+line below composer 03
+line below composer 04
+line below composer 05
+line below composer 06
+line below composer 07
+line below composer 08
+line below composer 09
+line below composer 10
+line below composer 11
+line below composer 12
+line below composer 13
+line below composer 14
+line below composer 15
+line below composer 16
+line below composer 17
+line below composer 18
+line below composer 19
+line below composer 20
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents                      /rc

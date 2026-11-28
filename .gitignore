@@ -1,0 +1,19 @@
+# 実データ入り設定(projects.conf 等)はコミットしない。example のみ同梱する。
+config/*.conf
+!config/*.conf.example
+
+# バックアップ・一時ファイル
+*.bak
+*.bak-*
+*.orig
+bin/*.bak
+bin/*.bak-*
+
+# エディタ・OS
+.DS_Store
+*~
+.swp
+
+# Python
+__pycache__/
+*.pyc

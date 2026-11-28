@@ -1,0 +1,8 @@
+Some earlier transcript content that must not control the state.
+──────────────────────────────────────────────────────────────────────────────
+✻ Waiting for 1 background agent to finish
+◯ researcher  Reading example_function in example_module… 10m 43s · ↓ 43.7k tokens
+──────────────────────────────────────────────────────────────────────────────
+❯ continue monitoring after worker finishes
+──────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · ← 1 agent                                      /rc

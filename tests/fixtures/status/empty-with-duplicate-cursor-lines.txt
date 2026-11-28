@@ -1,0 +1,24 @@
+⏺ ──────────── ostT olUse h oks… 0/3· 9s · ↓ 3tokens ·
+  ⎿  No queued notifications
+
+⏺ Thinking for 1m 14s… (ctrl+o toexpand)
+  ⎿  No new notifications showed up, so this looks like a stale or duplicated ─
+     wakeup prompt from earlier scheduling rather than a new event. Since I
+  Thought for 1m 14s (ctrl+o to expand)
+
+⏺
+✢ 作業は完了し、session1への報告も送信済みです。sample-testの結果(test_wk_common.sh
+✢ 105件PASS、test_wk_restart_archive.shens · thought for 68s)
+
+✢ Contemplating… (1m 53s · 795 tokens)────────────────────
+  5件PASS)はその報告に含めています。他に追加で対応することはありません。
+
+·Contemplating… (1m 55s · 809 tokens)── false-busy-wk-1 ─ ────────
+
+✻ Baked for 1m 56s · doe 12:23
+────────────────────── false-busy-wk-1 ─ ────────
+❯ 
+❯ 
+────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents                    /rc
+

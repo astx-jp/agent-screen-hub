@@ -1,0 +1,16 @@
+──────────────────────── session-inv-6408 ─
+
+────────────────────────────────────────
+────────────────────────────────────────
+  Feedback drafts
+
+    This session
+  ❯ Example feedback draft  bug
+    Other sessions
+    Another example draft  bug
+
+  Drafts live only ｯn this machine＠and are never sent without you. Unsent
+  drafts expire aft･r 30 days.
+
+  Enter to review ·d to discard ·Esc to close
+

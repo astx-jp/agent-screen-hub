@@ -1,0 +1,23 @@
+# ~/.config/sc/sc.conf — sc の任意設定。
+# 無くても組み込みデフォルトで動く。上書きしたい値だけ export して書けばよい。
+
+# プロジェクト対応表(projects.conf)に無い名前を探す既定ディレクトリ。
+# export WK_PROJECTS_BASE="$HOME/workspace/GitHub"
+
+# claude バイナリのパス。
+# export WK_CLAUDE_BIN="$HOME/.local/bin/claude"
+
+# screen バイナリを明示ピン留めしたい場合(既定は brew→system の順で自動検出)。
+# export WK_SCREEN="/opt/homebrew/bin/screen"
+
+# `wk status`用のClaude lifecycle hooks。既定は有効(1)。Claudeの設定本体は変更せず、
+# `wk new`がrepo内configをadditional --settingsとして渡す。互換確認等で無効化する時だけ0。
+# export WK_STATE_HOOKS=1
+# 状態JSONの保存先(既定: ~/.local/share/wk-spawn/status)。
+# export WK_STATE_DIR="$HOME/.local/share/wk-spawn/status"
+
+
+# Nesting and concurrent children (0 disables each limit).
+# export SC_MAX_DEPTH=3
+# export SC_MAX_ACTIVE=8
+# export SC_MAX_ACTIVE_GLOBAL=0

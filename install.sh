@@ -236,7 +236,7 @@ link_bin() {
   for name in "${BIN_NAMES[@]}"; do
     local src="$SCRIPT_DIR/bin/$name"
     local dst="$BIN_DIR/${name}${suffix}"
-    [ -f "$src" ] || { echo "skip (source missing): $src" >&2; continue; }
+    [ -f "$src" ] || continue
     if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
       echo "already linked: $dst"
       continue
@@ -284,6 +284,7 @@ load_agent() {
     echo "既に稼働中: gui/${UID_VAL}/${label} — 何もしません(再起動が必要なら手動で kickstart してください)"
     return 0
   fi
+  mkdir -p "$HOME/.local/share/wk-spawn"
   launchctl bootstrap "gui/${UID_VAL}" "$plist"
   echo "bootstrap しました: $plist"
 }
@@ -296,15 +297,13 @@ case "$mode" in
     generate_plists
     echo
     echo "次の一歩:"
-    echo "  1. $CONF_DIR/projects.conf を実データで編集する"
-    if [ -f "$SCRIPT_DIR/bin/claude-auth-healthcheck.sh" ]; then
-      echo "  2. (認証自己修復キットを使うなら) sc.conf（旧設定を利用中なら wk.conf）に Vault/Slack/RC_NAME を設定する"
-    fi
     if [ "${SC_SETUP_MODE:-0}" = 1 ]; then
-      echo "  3. 自動起動が必要なら sc setup --load-agent を実行する"
+      echo "  1. 必要に応じて sc.conf と projects.conf を設定する"
+      echo "  2. 切り離した仕事を使う場合は sc setup --load-agent を実行する"
     else
-      echo "  3. ./install.sh --test-link で <name>-new-test symlink を作り、動作確認する"
-      echo "  4. 問題なければ ./install.sh --link で本番名へ切替(既存は .orig へ自動退避)"
+      echo "  1. ./install.sh --link でコマンドをリンクする"
+      echo "  2. 必要に応じて sc.conf と projects.conf を設定する"
+      echo "  3. 切り離した仕事を使う場合は ./install.sh --load-agent を実行する"
     fi
     ;;
   link) link_bin "" ;;

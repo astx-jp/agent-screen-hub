@@ -1,12 +1,15 @@
 # agent-screen-hub
 
-**No dedicated app. Your everyday Claude app becomes the command center for Claude Code, Codex, and Antigravity.**
+`sc` is a macOS CLI for starting and operating AI agents (Claude Code, Codex, Antigravity, and Gemini CLI) in named
+terminal sessions on your Mac.
 
 [日本語](README.ja.md) | [Quick start](#quick-start) | [Installation](#installation) | [GitHub](https://github.com/astx-jp/agent-screen-hub)
 
-Ask Claude Code to have Codex review the code and Antigravity check the docs in parallel, then bring both answers back
-into the conversation. `sc` is the macOS CLI component that supplies the shared launch and result format for those jobs.
-Claude Code already runs its own agents in parallel; sc adds a common way to call agents from other vendors.
+In the middle of a conversation, say "do this investigation in a separate conversation." Claude uses `sc` to pick the
+project, start a named Claude Code session on your Mac, and hand it the first instruction. The original conversation
+carries on, and you can open the new one by name from your everyday Claude app. Codex and Antigravity sessions start
+the same way, and `sc run` hands a one-off job to another vendor's CLI and returns JSON. `sc` is the macOS CLI
+component behind this.
 
 **Install from source today** using the steps below. Homebrew distribution and the skills plugin are not published yet.
 Linux support comes later.
@@ -64,16 +67,11 @@ This check does not verify screen or socket access.
    > in parallel. Collect both JSON results with `sc result`, check their status, and summarize the findings here.
    > Do not edit files.
 
-## Keep the work on your side
+## Data and accounts
 
-Businesses often begin with work split across vendors, adapting their process to each vendor's tools.
-AI makes it possible to bring task assignment and result collection back into the business's own workflow.
-
-With sc, job records and session bindings live on your Mac. Your existing agent can send work to each vendor's CLI
-and collect the answers through one interface. The vendors still provide the models, authentication, and agent tools;
-you decide the task and use their results together to improve the deliverable.
-
-sc is open source and has no account of its own. Vendor subscriptions, usage limits, and data handling still apply.
+Job records and session bindings are stored on your Mac. sc is open source and has no account or server of its own.
+The vendors provide the models, authentication, and agent features, and their subscriptions, usage limits, and data
+handling still apply.
 
 ## Installation
 
@@ -116,6 +114,28 @@ mkdir -p "$HOME/.local/share/wk-spawn"
 user, without sudo. The spawner handles detached job requests; it does not enable Claude Remote Control.
 An already running job is left alone. If the installer reports a legacy spawner conflict, resolve it as instructed
 before using detached jobs.
+
+The spawner uses a fixed PATH (`~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`),
+so CLIs installed through nvm or similar tools may be available in your terminal but unavailable to `--detach`.
+Set absolute paths in `~/.config/sc/sc.conf`, for example:
+
+```sh
+export WK_CODEX_BIN="/absolute/path/to/codex"
+export WK_AGY_BIN="/absolute/path/to/agy"
+export WK_GEMINI_BIN="/absolute/path/to/gemini"
+```
+
+Use the path to each installed executable; `WK_GEMINI_BIN` also selects Gemini for direct runs.
+
+For an npm CLI whose script uses `#!/usr/bin/env node`, the Node runtime must also be available to the spawner.
+If Node is outside its PATH, create an executable wrapper and point `WK_GEMINI_BIN` at it (adjust both paths):
+
+```sh
+#!/bin/sh
+exec /absolute/path/to/node /absolute/path/to/gemini "$@"
+```
+
+Save the wrapper, make it executable with `chmod +x`, and set `WK_GEMINI_BIN` to its absolute path.
 
 ### Homebrew (planned)
 
@@ -223,8 +243,10 @@ The app must be able to find sc, run the vendor CLI, and access the project, aut
 - No sc account is needed, but each vendor CLI must be installed and authenticated separately.
 - Headless Gemini execution (`sc run gemini`) requires configuring Gemini CLI authentication, for example through
   an environment variable such as `GEMINI_API_KEY` or `~/.gemini/settings.json`.
-- Permissions differ by CLI. `sc run codex` uses a read-only sandbox by default;
-  `--auto` changes it to workspace-write. For Claude and Antigravity, `--auto` skips permission prompts.
+- Permissions differ by CLI. `sc new --agent codex` defaults to workspace-write; `--auto` uses danger-full-access.
+  `sc run codex` defaults to read-only; `--auto` uses workspace-write. `sc run gemini` defaults to plan mode and
+  `--auto` uses yolo mode. `sc new --agent gemini` leaves the default approval mode to Gemini; `--auto` uses yolo.
+  For Claude and Antigravity, `--auto` skips permission prompts.
 - Detached jobs require a compatible, running spawner. An older spawner can reject run requests.
 - Prompts, raw output, errors, and results are stored under `~/.local/share/wk-spawn/runs/`.
   Local storage does not prevent the vendor CLI from sending task data to its service.

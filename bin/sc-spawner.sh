@@ -30,9 +30,12 @@ WK_SPAWNER_DIR="$(cd -P "$(dirname "$WK_SPAWNER_PATH")" && pwd)"
 # shellcheck source=bin/wk-common.sh
 . "$WK_SPAWNER_DIR/wk-common.sh"
 
+set -a
+wk_load_hub_config
+set +a
 BASE="${WK_SPAWN_BASE:-$HOME/.local/share/wk-spawn}"
 REQ="$BASE/requests"; RES="$BASE/results"; LOG="$BASE/spawner.log"
-SID_DIR="$BASE/sid"
+SID_DIR="$HOME/.local/share/wk-spawn/sid"
 mkdir -p "$REQ" "$RES"
 chmod 700 "$BASE" "$REQ" "$RES" 2>/dev/null
 
@@ -212,13 +215,14 @@ printf '%s\n' "$$" > "$PIDFILE"
 rm -f "$CURRENT"
 log "sc-spawner started (pid $$, user $(id -un))"
 
+worker_ids=()
+worker_pids=()
 while :; do
   shopt -s nullglob
   for f in "$REQ"/*.req; do
     id=$(basename "$f" .req)
     req_mtime=$(file_mtime "$f")
     line=$(head -1 "$f" 2>/dev/null)
-    rm -f "$f"
     claim_at=$(date +%s)
     if [[ "$req_mtime" =~ ^[0-9]+$ ]]; then
       log "id=$id claimed queued_sec=$((claim_at - req_mtime)) requested_at=$(utc_stamp "$req_mtime")"
@@ -226,6 +230,16 @@ while :; do
       log "id=$id claimed"
     fi
     if [[ "$line" == $'@run-v1\t'"$id" && "$id" =~ ^run-[0-9a-f]{32}$ ]]; then
+      inflight=""
+      for i in "${!worker_ids[@]}"; do
+        if kill -0 "${worker_pids[$i]}" 2>/dev/null; then
+          [ "${worker_ids[$i]}" != "$id" ] || inflight=1
+        else
+          wait "${worker_pids[$i]}" 2>/dev/null || true
+          unset 'worker_ids[i]' 'worker_pids[i]'
+        fi
+      done
+      [ -z "$inflight" ] || continue
       (
         set -- "$BASE"
         set -a
@@ -234,6 +248,7 @@ while :; do
         export WK_SPAWN_BASE="$1"
         WK_SCREEN="$(wk_find_screen)" "$(wk_python3)" "$WK_SPAWNER_DIR/sc-run.py" worker "$id" </dev/null >/dev/null 2>&1
         worker_status=$?
+        if [ "$worker_status" -eq 75 ]; then exit 0; fi
         if [ ! -f "$1/runs/$id/result.json" ]; then
           result_tmp="$1/runs/$id/.spawner-result-$$"
           if printf '{"v":1,"id":"%s","status":"error","exit_code":1,"result":"FAIL worker exited without result (exit %s)"}\n' "$id" "$worker_status" > "$result_tmp"; then
@@ -245,10 +260,14 @@ while :; do
           fi
           rm -f "$result_tmp"
         fi
+        [ ! -f "$1/runs/$id/result.json" ] || rm -f "$1/requests/$id.req"
       ) &
+      worker_ids+=("$id")
+      worker_pids+=("$!")
       log "id=$id run worker started pid=$!"
       continue
     fi
+    rm -f "$f"
     if request_is_cancelled "$id"; then
       request_cancel "$id" "$REQUEST_CANCEL_REASON"
       continue
@@ -275,7 +294,41 @@ while :; do
     for reaped in $(PFX=wk- LEGACY_PFX=rc- SCREEN=screen wk_reap_dead_sockets "$name"); do
       log "id=$id reaped-dead-socket $reaped"
     done
-    if [[ "$extra" != '@argv-v1 '* ]] && screen -ls 2>/dev/null | grep -q "\.wk-$name[[:space:]]"; then
+    # Encoded requests carry an explicit agent for non-Claude sessions. Only Claude can use
+    # the legacy retry shortcut; sc-req still verifies the live process and cwd.
+    retry_allowed=""
+    if [[ "$extra" != '@argv-v1 '* ]]; then
+      retry_allowed=1
+    else
+      decoded_args=()
+      while IFS= read -r -d '' arg; do decoded_args+=("$arg"); done < <(printf '%s' "${extra#* }" | /usr/bin/base64 --decode 2>/dev/null && printf 'wk-argv-end\0')
+      retry_agent=""
+      retry_agent_seen=""
+      count="${#decoded_args[@]}"
+      if [ "$count" -le 1 ] || [ "${decoded_args[$((count - 1))]}" != wk-argv-end ]; then
+        decoded_args=()
+      else
+        unset 'decoded_args[count - 1]'
+      fi
+      for ((i=0; i<${#decoded_args[@]}; i++)); do
+        case "${decoded_args[$i]}" in
+          --agent)
+            i=$((i+1))
+            if [ -n "$retry_agent_seen" ] || [ "$i" -ge "${#decoded_args[@]}" ]; then
+              retry_agent=invalid; break
+            fi
+            retry_agent_seen=1
+            retry_agent="${decoded_args[$i]}" ;;
+          --resume|-r|--config-dir|--effort|--add-dir|--model|--base-name)
+            i=$((i+1)) ;;
+        esac
+      done
+      if [ "$count" -gt 1 ] && [ "${#decoded_args[@]}" -gt 0 ]; then
+        [ -n "$retry_agent_seen" ] || retry_agent=claude
+        [ "$retry_agent" != claude ] || retry_allowed=1
+      fi
+    fi
+    if [ -n "$retry_allowed" ] && screen -ls 2>/dev/null | grep -q "\.wk-$name[[:space:]]"; then
       log "id=$id already-running wk-$name"
       echo "OK already-running" > "$RES/$id.result"
       request_cleanup "$id"
@@ -324,7 +377,7 @@ while :; do
       screen -ls 2>/dev/null | grep -q "\.wk-$name[[:space:]]" && { ok=1; break; }
       sleep 0.5
     done
-    if [ -n "$ok" ] && [ "$generation_sid" = "$expected_sid" ]; then
+    if [ -n "$ok" ] && [ -n "$generation" ] && [ -n "$expected_sid" ] && [ "$generation_sid" = "$expected_sid" ]; then
       printf 'OK spawned generation=%s sid=%s\n' "$generation" "$expected_sid" > "$RES/$id.result"
       log "id=$id OK wk-$name alive generation=$generation sid=$expected_sid"
     else

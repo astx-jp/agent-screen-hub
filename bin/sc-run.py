@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Headless runs and durable result retrieval for sc."""
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -240,7 +241,19 @@ def main():
     a=parser.parse_args()
     if a.command=='worker':
         if not re.fullmatch(r'run-[0-9a-f]{32}',a.id): parser.error('invalid id')
-        return execute(a.id)['exit_code']
+        with (RUNS/a.id/'worker.lock').open('a') as lock:
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError: return 75
+            folder = RUNS/a.id
+            if (folder/'result.json').exists(): return 0
+            marker = folder/'worker-started'
+            try:
+                marker.touch(exist_ok=False)
+            except FileExistsError:
+                save(folder/'result.json', dict(v=1,id=a.id,status='error',exit_code=1,
+                    result='worker stopped without a result; inspect the previous run before retrying'))
+                return 1
+            return execute(a.id)['exit_code']
     if a.command=='result':
         if not math.isfinite(a.wait) or a.wait < 0: parser.error('invalid wait')
         if any(not re.fullmatch(r'run-[0-9a-f]{32}',i) for i in a.ids): parser.error('invalid id')

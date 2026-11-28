@@ -37,7 +37,7 @@ LAUNCHCTL_BIN="${WK_LAUNCHCTL_BIN:-$(command -v launchctl)}"
 requested_name=${1:-}
 [ -z "$requested_name" ] && { echo "usage: sc-spawn <name> [--auto] [dir]"; exit 1; }
 shift
-extra="$*"
+extra_args=("$@")
 SPAWN_BASE="${WK_SPAWN_BASE:-$HOME/.local/share/wk-spawn}"
 SID_DIR="$SPAWN_BASE/sid"
 mkdir -p "$SID_DIR" || { echo "sc-spawn: sid directory unavailable" >&2; exit 1; }
@@ -49,12 +49,11 @@ base_lock_dir="$WK_SID_BASE_LOCK_PATH"
 trap 'wk_sid_lock_release "$base_lock_dir"' EXIT
 trap 'wk_sid_lock_release "$base_lock_dir"; exit 1' HUP INT QUIT TERM
 name=$(wk_allocate_name "$requested_name")
-forward_extra="$extra"
+forward_args=()
 if [ "$name" != "$requested_name" ]; then
-  forward_extra="--base-name $requested_name"
-  [ -z "$extra" ] || forward_extra="$forward_extra $extra"
+  forward_args+=(--base-name "$requested_name")
 fi
-forward_extra="$forward_extra --allocation-lock-held"
+forward_args+=("${extra_args[@]+"${extra_args[@]}"}" --allocation-lock-held)
 
 WK="$HOME/.local/bin/sc"
 [ -x "$WK" ] || WK="$HOME/.local/bin/wk"
@@ -80,28 +79,40 @@ fi
 CONTEXT_FILE="$SPAWN_TMP/$LABEL-$$-$RANDOM.ctx"
 wk_caller_context --file "$CONTEXT_FILE" || { echo "sc-spawn: cannot save caller context" >&2; exit 1; }
 
+# Quote each shell argument and escape XML separately; launchd passes the
+# resulting command as one argument to bash.
+quote_shell() { printf '%q' "$1"; }
+xml_escape() { printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g'; }
+cmd="WK_SPAWN_CONTEXT_FILE=$(quote_shell "$CONTEXT_FILE") $(quote_shell "$WK") new $(quote_shell "$name")"
+for arg in "${forward_args[@]}"; do cmd="$cmd $(quote_shell "$arg")"; done
+cmd="$cmd; rc=\$?; rm -f $(quote_shell "$CONTEXT_FILE"); if [ \"\$rc\" -eq 0 ]; then status=SID-REGISTERED; else status=SID-REGISTRATION-FAILED; fi; printf '[%s] source=sc-spawn name=%s status=%s exit=%s detail-log=%s\\n' \"\$(date '+%F %T')\" $(quote_shell "$name") \"\$status\" \"\$rc\" $(quote_shell "$LOG") >> $(quote_shell "$SPAWNER_LOG"); $(quote_shell "$LAUNCHCTL_BIN") bootout $(quote_shell "gui/$UID_/$LABEL"); exit \"\$rc\""
+cmd_xml=$(xml_escape "$cmd")
+home_xml=$(xml_escape "$HOME")
+log_xml=$(xml_escape "$LOG")
+label_xml=$(xml_escape "$LABEL")
+
 cat > "$PL" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>$LABEL</string>
+  <key>Label</key><string>$label_xml</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
     <string>-lc</string>
-    <string>WK_SPAWN_CONTEXT_FILE='$CONTEXT_FILE' '$WK' new '$name' $forward_extra; rc=\$?; rm -f '$CONTEXT_FILE'; if [ "\$rc" -eq 0 ]; then status=SID-REGISTERED; else status=SID-REGISTRATION-FAILED; fi; printf '[%s] source=sc-spawn name=%s status=%s exit=%s detail-log=%s\n' "\$(date '+%F %T')" '$name' "\$status" "\$rc" '$LOG' >> '$SPAWNER_LOG'; '$LAUNCHCTL_BIN' bootout 'gui/$UID_/$LABEL'; exit "\$rc"</string>
+    <string>$cmd_xml</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>AbandonProcessGroup</key><true/>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>HOME</key><string>$HOME</string>
-    <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>$home_xml</string>
+    <key>PATH</key><string>$home_xml/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>TERM</key><string>xterm-256color</string>
   </dict>
-  <key>StandardOutPath</key><string>$LOG</string>
-  <key>StandardErrorPath</key><string>$LOG</string>
+  <key>StandardOutPath</key><string>$log_xml</string>
+  <key>StandardErrorPath</key><string>$log_xml</string>
 </dict>
 </plist>
 PLIST

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keep ordinary exact-name, allocation, resume, restart and fork semantics."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -104,7 +105,10 @@ exit 91
         def respond():
             while not stop.is_set():
                 for request in (spawn / "requests").glob("*.req"):
-                    observed.append(request.read_text())
+                    name, payload = request.read_text().strip().split("\t", 1)
+                    self.assertTrue(payload.startswith("@argv-v1 "))
+                    argv = base64.b64decode(payload.split(" ", 1)[1]).decode().split("\0")[:-1]
+                    observed.append((name, argv))
                     (spawn / "results" / (request.stem + ".result")).write_text("OK synthetic\n")
                     request.unlink()
                 stop.wait(0.01)
@@ -140,7 +144,7 @@ exit 91
             ["recover", "--exact-name", "--resume", SID, str(project)])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, f"OK recover {project} pid=4343\n")
-        self.assertEqual(observed, [f"recover\t--exact-name --resume {SID} {project}\n"])
+        self.assertEqual(observed, [("recover", ["--exact-name", "--resume", SID, str(project)])])
         self.assertEqual(self.pointer.read_bytes(), pointer_before)
         self.assertEqual(binding.read_bytes(), binding_before)
 
@@ -215,7 +219,7 @@ exit 91
                     ["recover", "--exact-name", "--resume", SID, flag, "--replace-sid", str(project)])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(observed,
-                                 [f"recover\t--exact-name --resume {SID} {flag} --replace-sid {project}\n"])
+                                 [("recover", ["--exact-name", "--resume", SID, flag, "--replace-sid", str(project)])])
                 self.assertEqual((self.pointer.read_bytes(), binding.read_bytes()), before)
                 self.assertTrue(all(line == "-ls" for line in self.screen_log.read_text().splitlines()))
 
@@ -226,8 +230,9 @@ exit 91
         result, observed = self.synthetic_request(["restart", "recover"], executable="wk")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(observed), 1)
-        self.assertTrue(observed[0].startswith(f"recover\t--exact-name --resume {SID} "))
-        self.assertIn("--lifecycle-lock-held", observed[0])
+        self.assertEqual(observed[0][0], "recover")
+        self.assertEqual(observed[0][1][:3], ["--exact-name", "--resume", SID])
+        self.assertIn("--lifecycle-lock-held", observed[0][1])
         self.assertEqual((self.pointer.read_bytes(), binding.read_bytes()), before)
         self.assertTrue(all(line == "-ls" for line in self.screen_log.read_text().splitlines()))
 

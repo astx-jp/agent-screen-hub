@@ -50,6 +50,40 @@ class StructuredRun(unittest.TestCase):
             q=self.run_sc('result',rid,'--wait','8'); self.assertEqual(q.returncode,0,q.stdout+q.stderr); self.assertEqual(json.loads(q.stdout)[0]['result'],'2\n')
         finally:
             sp.terminate(); sp.wait(timeout=5)
+    def test_review_config_base_spawner(self):
+        import time
+        conf=self.p/'config'; conf.write_text('WK_SPAWN_BASE="'+str(self.p/'custom')+'"\n')
+        self.env.pop('WK_SPAWN_BASE'); self.env.update(SC_CONF_FILE=str(conf), FAKE_OUTPUT=str(ROOT/'tests/fixtures/run/claude-success.json'))
+        sp=subprocess.Popen(['bash',str(ROOT/'bin/sc-spawner.sh')],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            rid=json.loads(self.run_sc('run','claude','--detach','-').stdout)['id']
+            q=self.run_sc('result',rid,'--wait','5')
+            self.assertEqual(json.loads(q.stdout)[0]['status'],'ok',q.stdout+q.stderr)
+        finally:
+            sp.terminate(); sp.wait(timeout=5)
+    def test_review_run_request_retained_until_worker_finishes(self):
+        import time
+        fake=self.p/'fake'; fake.write_text('#!/bin/sh\nsleep 3\ncat "$FAKE_OUTPUT"\n')
+        self.env['FAKE_OUTPUT']=str(ROOT/'tests/fixtures/run/claude-success.json')
+        sp=subprocess.Popen(['bash',str(ROOT/'bin/sc-spawner.sh')],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            rid=json.loads(self.run_sc('run','claude','--detach','-').stdout)['id']
+            time.sleep(1.5)
+            self.assertTrue((self.p/'base/requests'/(rid+'.req')).exists())
+            q=self.run_sc('result',rid,'--wait','8'); self.assertEqual(json.loads(q.stdout)[0]['status'],'ok')
+        finally:
+            sp.terminate(); sp.wait(timeout=5)
+    def test_review_worker_crash_does_not_repeat_job(self):
+        p=self.run_sc('run','claude','--detach','-'); rid=json.loads(p.stdout)['id']
+        folder=self.p/'base/runs'/rid; (folder/'worker-started').touch()
+        self.env['FAKE_OUTPUT']=str(ROOT/'tests/fixtures/run/claude-success.json')
+        sp=subprocess.Popen(['bash',str(ROOT/'bin/sc-spawner.sh')],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            q=self.run_sc('result',rid,'--wait','8'); row=json.loads(q.stdout)[0]
+            self.assertEqual(row['status'],'error')
+            self.assertIn('worker',row['result'])
+        finally:
+            sp.terminate(); sp.wait(timeout=5)
     def test_detach_spawner_failures(self):
         import time
         ids=[]

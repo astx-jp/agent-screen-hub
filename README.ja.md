@@ -2,11 +2,11 @@
 
 # agent-screen-hub
 
-**専用アプリはいらない。いつもの Claude アプリが、Claude Code・Codex・Antigravity の司令塔になる。**
+`sc` は、AI エージェント（Claude Code・Codex・Antigravity・Gemini CLI）を Mac 上の名前付き端末セッションで立ち上げ、操作するための macOS 用 CLI です。
 
 [English](README.md) | [クイックスタート](#クイックスタート) | [インストール](#インストール) | [GitHub](https://github.com/astx-jp/agent-screen-hub)
 
-Claude Code に「Codex にコードレビュー、Antigravity にドキュメントの確認を並行して頼み、両方の回答を持ち帰って」と依頼する。`sc` は、その仕事の起動と結果の形式を揃える macOS 用 CLI の部品です。Claude Code 自体のエージェントによる並列作業に加え、ベンダーをまたぐ仕事にも共通の呼び出し方を用意します。
+会話の途中で「この調査は別の会話でやって」と頼むと、Claude は `sc` でプロジェクトを選び、名前付きの Claude Code セッションを Mac に立ち上げて、最初の指示を渡します。元の会話はそのまま続き、切り出した会話にはいつもの Claude アプリから名前で入れます。Codex・Antigravity のセッションも同じように立ち上げられ、他社の CLI に 1 回だけ仕事を頼んで JSON で受け取る `sc run` もあります。`sc` は、これを支える macOS 用 CLI の部品です。
 
 **今すぐ使うには、以下のソースからの手順でインストールしてください。** Homebrew 配布・skills プラグインは未公開です。Linux 対応は今後の予定です。
 
@@ -53,13 +53,9 @@ Claude Code は、すでに[サブエージェントによる並列委任](https
    > `sc run --detach` で、Codex にこのプロジェクトのコードレビュー、Antigravity（`agy`）に README の確認を並行して頼んでください。
    > `sc result` で両方の JSON を回収し、状態を確認して、指摘をこの会話にまとめてください。ファイルは変更しないでください。
 
-## 仕事の主導権を手元に置く
+## データとアカウント
 
-事業会社の仕事は、複数のベンダーにまたがり、それぞれのツールに合わせるところから始まりがちです。AI に仕事を依頼できるようになった今、仕事の割り振りと結果の回収を、自分たちの業務の流れに戻せます。
-
-sc では、実行記録とセッションの対応を自分の Mac に置きます。いつものエージェントから各社の CLI に仕事を渡し、共通の窓口で結果を受け取る。モデル・認証・エージェントの道具は各ベンダーが提供し、事業会社が仕事の目的を決め、それぞれの結果を合わせて成果物の質を上げます。
-
-sc はオープンソースで、専用のアカウントはありません。各ベンダーの契約・利用上限・データの取り扱いは引き続き適用されます。
+実行記録とセッションの対応は、利用者の Mac に保存されます。sc はオープンソースで、専用のアカウントやサーバーはありません。モデル・認証・各エージェントの機能は各ベンダーが提供し、各ベンダーの契約・利用上限・データの取り扱いは引き続き適用されます。
 
 ## インストール
 
@@ -96,6 +92,28 @@ mkdir -p "$HOME/.local/share/wk-spawn"
 `--load-agent` は、spawner の plist を `~/Library/LaunchAgents/` に置き、ログイン中のユーザーの launchd に登録します。sudo は不要です。
 spawner は切り離した仕事の依頼を処理します。Claude Remote Control を有効にする操作ではありません。
 すでに稼働中なら変更しません。旧 spawner との競合が表示されたら、案内に従って解消してから切り離した仕事を使ってください。
+
+spawner の PATH は `~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` に固定されています。
+nvm などで導入した CLI は端末では使えても、`--detach` では見つからないことがあります。
+`~/.config/sc/sc.conf` に各実行ファイルの絶対パスを設定してください。
+
+```sh
+export WK_CODEX_BIN="/absolute/path/to/codex"
+export WK_AGY_BIN="/absolute/path/to/agy"
+export WK_GEMINI_BIN="/absolute/path/to/gemini"
+```
+
+`WK_GEMINI_BIN` は通常の実行でも Gemini の実行ファイルを指定します。
+
+npm CLI が `#!/usr/bin/env node` を使う場合、spawner から Node も見つかる必要があります。
+Node が spawner の PATH 外にある場合は、実行可能なラッパーを作り `WK_GEMINI_BIN` に指定します（両方のパスを変更してください）。
+
+```sh
+#!/bin/sh
+exec /absolute/path/to/node /absolute/path/to/gemini "$@"
+```
+
+ラッパーを保存し、`chmod +x` で実行可能にして、`WK_GEMINI_BIN` にその絶対パスを設定してください。
 
 ### Homebrew（予定）
 
@@ -185,7 +203,7 @@ sc restart review-1
 - 現在は macOS 専用です。Linux は今後対応する予定です。
 - sc 専用のアカウントは不要ですが、各ベンダーの CLI をそれぞれ導入・認証する必要があります。
 - Gemini の画面なし実行（`sc run gemini`）には、Gemini CLI の認証方法の設定が必要です。たとえば `GEMINI_API_KEY` などの環境変数、または `~/.gemini/settings.json` で設定します。
-- 権限は CLI ごとに異なります。`sc run codex` の既定は read-only sandbox で、`--auto` は workspace-write に変わります。Claude・Antigravity の `--auto` は権限確認を省略します。
+- 権限は CLI ごとに異なります。`sc new --agent codex` の既定は workspace-write で、`--auto` は danger-full-access に変わります。`sc run codex` の既定は read-only で、`--auto` は workspace-write に変わります。`sc run gemini` の既定は plan モードで、`--auto` は yolo モードです。`sc new --agent gemini` は既定の権限モードを Gemini に任せ、`--auto` は yolo モードです。Claude・Antigravity の `--auto` は権限確認を省略します。
 - 切り離した仕事には、対応版の spawner の常駐が必要です。古い spawner は実行依頼を拒否することがあります。
 - 依頼文・生の出力・エラー・結果は `~/.local/share/wk-spawn/runs/` に保存します。ローカルに記録することは、各社 CLI がタスクのデータをサービスへ送信しないという意味ではありません。
 

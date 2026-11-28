@@ -22,6 +22,7 @@ GH=""
 [ -x "$ROOT/tests/fixtures/fake-claude.sh" ] || { echo "FAIL: fake claude fixture is not executable" >&2; exit 1; }
 
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/agent-wk-test.XXXXXX")"
+export WK_TMP_DIR="$TEST_TMP/wk-tmp"
 cd "${TMPDIR:-/tmp}"
 SCREENDIR="$(mktemp -d d.XXXXXX)"
 export SCREENDIR
@@ -134,7 +135,11 @@ start_fake_req_spawner() { # $1..$7 required, $8=expected args, $9=result delay
       for request in "$req_dir"/*.req; do
         [ -f "$request" ] || continue
         line="$(<"$request")"
-        [ "${line#"$expected_prefix"}" != "$line" ] || exit 1
+        python3 -c 'import base64, sys
+name, payload = sys.argv[1].split("\t", 1)
+assert name == sys.argv[2] and payload.startswith("@argv-v1 ")
+args = base64.b64decode(payload.split(" ", 1)[1]).decode().split("\0")
+assert all(part in args for part in sys.argv[3].split())' "$line" "$expected_name" "$expected_args" || exit 1
         request_id="$(basename "$request" .req)"
         rm -f "$request"
         "$SCREEN" -U -dmS "${PFX}${expected_name}" bash -lc "cd '$cwd' && exec -a '$argv0' /bin/sleep 60"

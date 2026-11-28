@@ -236,12 +236,16 @@ while [ "$arg_index" -lt "${#args[@]}" ]; do
       arg_index=$((arg_index + 1))
       [ "$arg_index" -lt "${#args[@]}" ] || wk_req_fail "$requested_name" "-" "$arg の値がありません"
       [ "$arg" != --agent ] || agent="${args[$arg_index]}"
-      forward_args+=("${args[$arg_index]}")
+      value="${args[$arg_index]}"
+      if [ "$arg" = --config-dir ] || [ "$arg" = --add-dir ]; then
+        [ -n "$value" ] || wk_req_fail "$requested_name" "-" "$arg の値が空です"
+        case "$value" in /*) ;; *) value="$PWD/$value" ;; esac
+      fi
+      forward_args+=("$value")
       ;;
     --model)
       arg_index=$((arg_index + 1))
       [ "$arg_index" -lt "${#args[@]}" ] || wk_req_fail "$requested_name" "-" "--model の値がありません"
-      # spawner の .req は単語分割で sc new へ渡るため、依頼を作る前にここで弾く。
       wk_model_name_valid "${args[$arg_index]}" \
         || wk_req_fail "$requested_name" "-" "--model の値 '${args[$arg_index]}' が不正です(英数字・.・_・-のみ。例: opus, sonnet)"
       forward_args+=(--model "${args[$arg_index]}")
@@ -270,12 +274,10 @@ while [ "$arg_index" -lt "${#args[@]}" ]; do
     -*)
       wk_req_fail "$requested_name" "-" "未知のオプション: $arg" ;;
     *)
-      extra_dir="$arg"
-      forward_args+=("$arg") ;;
+      extra_dir="$arg" ;;
   esac
   arg_index=$((arg_index + 1))
 done
-extra="${forward_args[*]:-}"
 
 # --exact-name(指定名をそのまま使う)と --suffix(採番して埋め込む)は目的が
 # 矛盾する。併用時にsuffixを無言で捨てると気付かれにくい事故になるため拒否する。
@@ -310,27 +312,17 @@ dir=$(resolve_dir "$requested_name" "$extra_dir" 2>/dev/null) || {
 [ -n "$dir" ] && [ -d "$dir" ] || wk_req_fail "$name" "${extra_dir:-(auto)}" "dirが存在しません"
 if [ -z "$agent" ]; then
   agent=$(wk_project_agent "$requested_name")
-  [ "$agent" != agy ] || forward_args+=(--agent agy)
+  [ -z "$agent" ] || [ "$agent" = claude ] || forward_args+=(--agent "$agent")
 fi
 agent="${agent:-claude}"
 internal_args=()
 [ "$name" = "$requested_name" ] || internal_args+=(--base-name "$requested_name")
 [ -z "$base_lock_dir" ] || internal_args+=(--allocation-lock-held)
 [ "${WK_LIFECYCLE_LOCK_HELD:-0}" != 1 ] || internal_args+=(--lifecycle-lock-held)
-if [ "$agent" = agy ]; then
-  # The request remains one TAB-delimited line. Preserve argv boundaries for
-  # the cwd and repeatable --add-dir, including directories with spaces.
-  encoded_args=$(printf '%s\0' "${forward_args[@]+"${forward_args[@]}"}" \
-    "${internal_args[@]+"${internal_args[@]}"}" "$dir" | /usr/bin/base64 | tr -d '\r\n')
-  forward_extra="@argv-v1 $encoded_args"
-else
-  forward_extra="$extra"
-  if [ "$name" != "$requested_name" ]; then
-    forward_extra="--base-name $requested_name${extra:+ $extra}"
-  fi
-  [ -z "$base_lock_dir" ] || forward_extra="$forward_extra --allocation-lock-held"
-  [ "${WK_LIFECYCLE_LOCK_HELD:-0}" != 1 ] || forward_extra="$forward_extra --lifecycle-lock-held"
-fi
+# Keep argument boundaries and pass the caller-resolved working directory.
+encoded_args=$(printf '%s\0' "${forward_args[@]+"${forward_args[@]}"}" \
+  "${internal_args[@]+"${internal_args[@]}"}" "$dir" | /usr/bin/base64 | tr -d '\r\n')
+forward_extra="@argv-v1 $encoded_args"
 
 REQ="$BASE/requests"; RES="$BASE/results"
 mkdir -p "$REQ" "$RES" 2>/dev/null || wk_req_fail "$name" "$dir" "request directoryを作成できません"

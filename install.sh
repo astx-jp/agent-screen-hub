@@ -285,7 +285,14 @@ load_agent() {
     return 0
   fi
   mkdir -p "$HOME/.local/share/wk-spawn"
-  launchctl bootstrap "gui/${UID_VAL}" "$plist"
+  rc=0
+  launchctl bootstrap "gui/${UID_VAL}" "$plist" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "bootstrap に失敗しました。画面にログインしていないユーザー(ssh や sudo -u など)では登録できないことがあります。" >&2
+    echo "plist は配置済みなので、次に画面へログインした時に読み込まれます。" >&2
+    echo "すぐ登録するには、ログイン済みの画面のターミナルで 'sc setup --load-agent' をやり直してください。" >&2
+    return "$rc"
+  fi
   echo "bootstrap しました: $plist"
 }
 

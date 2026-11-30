@@ -13,7 +13,7 @@ cat > "$TMP/fake/launchctl" <<'SH'
 printf '%s\n' "$*" >> "$LOG"
 case "$1" in
   print) case "$*" in *sc-spawner*) [ "${FAKE_LOADED:-0}" = 1 ] && exit 0;; esac; exit 1;;
-  bootstrap) exit 0;; *) exit 1;;
+  bootstrap) [ "${FAKE_BOOTSTRAP_FAIL:-0}" = 1 ] && exit 125; exit 0;; *) exit 1;;
 esac
 SH
 chmod +x "$TMP/fake/launchctl"
@@ -68,4 +68,11 @@ grep -q '^bootstrap ' "$LOG"
 : > "$LOG"
 FAKE_LOADED=1 "$ROOT/bin/sc" setup --load-agent > "$TMP/out"
 ! grep -q '^bootstrap ' "$LOG"
+export HOME="$TMP/home5"
+mkdir -p "$HOME"
+rc=0
+FAKE_BOOTSTRAP_FAIL=1 "$ROOT/bin/sc" setup --load-agent > "$TMP/out" 2>&1 || rc=$?
+[ "$rc" != 0 ]
+grep -q '次に画面へログインした時' "$TMP/out"
+grep -q "sc setup --load-agent' をやり直" "$TMP/out"
 echo 'setup: ok'

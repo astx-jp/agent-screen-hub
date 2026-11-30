@@ -27,7 +27,8 @@ class AgentScreenHub < Formula
     <<~EOS
       Run `sc setup` to create configuration and LaunchAgent files.
       Run `sc setup --load-agent` only when you want the spawner registered.
-      Codex sessions also need Python websockets >= 12; see the release guide.
+      Codex sessions also need Python websockets >= 12:
+        python3 -m pip install 'websockets>=12'
     EOS
   end
 

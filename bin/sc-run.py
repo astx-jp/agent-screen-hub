@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -131,6 +132,10 @@ def execute(run_id):
             model = cfg['model']; schema = cfg['schema']; auto = cfg['auto']
             default = {'claude':str(Path.home()/'.local/bin/claude'),'codex':'codex','gemini':str(Path.home()/'.local/bin/gemini'),'agy':'agy'}[agent]
             binary = os.environ.get('WK_'+agent.upper()+'_BIN') or default
+            # npm / Homebrew installs land outside ~/.local/bin; fall back to PATH
+            # (the spawner LaunchAgent sets one) instead of failing on the fixed path.
+            if binary == default and default.startswith('/') and not os.access(default, os.X_OK):
+                binary = shutil.which(agent) or default
             if agent == 'claude':
                 cmd=[binary,'-p','--output-format','json','--permission-prompts','none','--session-id',str(uuid.uuid4())]
                 if schema: cmd += ['--json-schema',schema]

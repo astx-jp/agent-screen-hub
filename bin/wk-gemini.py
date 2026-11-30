@@ -161,7 +161,13 @@ def wait_ready(name, timeout):
 
 
 def gemini_bin():
-    return os.environ.get('WK_GEMINI_BIN') or str(Path.home() / '.local/bin/gemini')
+    if os.environ.get('WK_GEMINI_BIN'):
+        return os.environ['WK_GEMINI_BIN']
+    local = Path.home() / '.local/bin/gemini'
+    # npm / Homebrew installs land outside ~/.local/bin; fall back to PATH.
+    if os.access(local, os.X_OK):
+        return str(local)
+    return shutil.which('gemini') or str(local)
 
 
 def launch(record, resume):

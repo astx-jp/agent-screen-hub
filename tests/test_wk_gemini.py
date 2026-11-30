@@ -294,6 +294,20 @@ class GeminiTests(unittest.TestCase):
 class QuitWindowTests(unittest.TestCase):
     """screen を閉じても残る gemini 本体(親が 1 になった孤児)を終了させる。"""
 
+    def test_gemini_bin_prefers_local_bin_then_path(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        with patch.dict(os.environ, {'WK_GEMINI_BIN': '', 'HOME': str(home)}), \
+             patch.object(wk.shutil, 'which', return_value='/opt/homebrew/bin/gemini'):
+            self.assertEqual(wk.gemini_bin(), '/opt/homebrew/bin/gemini')
+            local = home / '.local/bin/gemini'
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_text('#!/bin/sh\n'); local.chmod(0o755)
+            self.assertEqual(wk.gemini_bin(), str(local))
+        with patch.dict(os.environ, {'WK_GEMINI_BIN': '/custom/gemini'}):
+            self.assertEqual(wk.gemini_bin(), '/custom/gemini')
+
     def test_quit_window_ends_processes_that_outlive_the_window(self):
         name = 'orphan-ut-1'
         # screen 窓に見える親(argv0 を偽装)と、その配下で SIGHUP を無視する子

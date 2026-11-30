@@ -161,7 +161,13 @@ def wait_ready(name, timeout):
 
 
 def gemini_bin():
-    return os.environ.get('WK_GEMINI_BIN') or str(Path.home() / '.local/bin/gemini')
+    if os.environ.get('WK_GEMINI_BIN'):
+        return os.environ['WK_GEMINI_BIN']
+    local = Path.home() / '.local/bin/gemini'
+    # npm / Homebrew installs land outside ~/.local/bin; fall back to PATH.
+    if os.access(local, os.X_OK):
+        return str(local)
+    return shutil.which('gemini') or str(local)
 
 
 def launch(record, resume):
@@ -181,7 +187,12 @@ def launch(record, resume):
         diagnostics = ''
         with contextlib.suppress(ValueError):
             diagnostics = ' | ' + ' / '.join(l.strip() for l in hardcopy(name).splitlines() if l.strip())[-300:]
-        raise ValueError(f'gemini did not become ready within {timeout:g}s{diagnostics}')
+        # The window is deliberately left running and counted as unverified
+        # (docs/internal/nesting-guard-design.md); tell the user how to recover.
+        raise ValueError(f'gemini did not become ready within {timeout:g}s{diagnostics}'
+                         f' | screen {window(name)} was left running and still holds the name {name};'
+                         f' check it with `screen -r {window(name)}`, end it, then run'
+                         f' `sc admission-reclaim {name} --confirmed-stopped`')
 
 
 def shlex_quote(value):

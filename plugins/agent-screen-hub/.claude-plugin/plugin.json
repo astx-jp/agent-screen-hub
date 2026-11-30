@@ -1,7 +1,7 @@
 {
   "name": "agent-screen-hub",
   "description": "Skills for using and recovering agent screen hub sessions.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "astx-jp"
   }

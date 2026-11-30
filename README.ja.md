@@ -204,6 +204,7 @@ sc restart review-1
 - 現在は macOS 専用です。Linux は今後対応する予定です。
 - sc 専用のアカウントは不要ですが、各ベンダーの CLI をそれぞれ導入・認証する必要があります。
 - Gemini の画面なし実行（`sc run gemini`）には、Gemini CLI の認証方法の設定が必要です。たとえば `GEMINI_API_KEY` などの環境変数、または `~/.gemini/settings.json` で設定します。
+- Gemini の対話セッション（`sc new <名前> --agent gemini`）では、認証方法の選択も必要です。環境変数だけでは Gemini CLI が認証方法の選択画面で止まり、`sc new` が時間切れになります。API キーを使う場合は、`~/.gemini/settings.json` に `{"security": {"auth": {"selectedType": "gemini-api-key"}}}` を書きます。
 - 権限は CLI ごとに異なります。`sc new --agent codex` の既定は workspace-write で、`--auto` は danger-full-access に変わります。`sc run codex` の既定は read-only で、`--auto` は workspace-write に変わります。`sc run gemini` の既定は plan モードで、`--auto` は yolo モードです。`sc new --agent gemini` は既定の権限モードを Gemini に任せ、`--auto` は yolo モードです。Claude・Antigravity の `--auto` は権限確認を省略します。
 - 切り離した仕事には、対応版の spawner の常駐が必要です。古い spawner は実行依頼を拒否することがあります。
 - 依頼文・生の出力・エラー・結果は `~/.local/share/wk-spawn/runs/` に保存します。ローカルに記録することは、各社 CLI がタスクのデータをサービスへ送信しないという意味ではありません。

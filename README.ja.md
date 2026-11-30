@@ -8,7 +8,7 @@
 
 会話の途中で「この調査は別の会話でやって」と頼むと、Claude は `sc` でプロジェクトを選び、名前付きの Claude Code セッションを Mac に立ち上げて、最初の指示を渡します。元の会話はそのまま続き、切り出した会話にはいつもの Claude アプリから名前で入れます。Codex・Antigravity のセッションも同じように立ち上げられ、他社の CLI に 1 回だけ仕事を頼んで JSON で受け取る `sc run` もあります。`sc` は、これを支える macOS 用 CLI の部品です。
 
-**今すぐ使うには、以下のソースからの手順でインストールしてください。** Homebrew 配布・skills プラグインは未公開です。Linux 対応は今後の予定です。
+以下の Homebrew またはソースからの手順でインストールしてください。skills プラグインは未公開です。Linux 対応は今後の予定です。
 
 ## Claude Code 単体に何が加わるか
 
@@ -115,12 +115,13 @@ exec /absolute/path/to/node /absolute/path/to/gemini "$@"
 
 ラッパーを保存し、`chmod +x` で実行可能にして、`WK_GEMINI_BIN` にその絶対パスを設定してください。
 
-### Homebrew（予定）
+### Homebrew
 
-**まだ公開していません。** tap のリポジトリは `astx-jp/homebrew-tap` を予定しています。
+tap のリポジトリは `astx-jp/homebrew-tap` です。今の Homebrew は、公式以外の tap の formula を `brew trust` で信頼するまで読み込みません。
 
 ```sh
 brew tap astx-jp/tap
+brew trust astx-jp/tap
 brew install agent-screen-hub
 sc setup
 ```

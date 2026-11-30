@@ -1,8 +1,8 @@
 class AgentScreenHub < Formula
   desc "Manage named coding-agent sessions on macOS"
   homepage "https://github.com/astx-jp/agent-screen-hub"
-  url "https://github.com/astx-jp/agent-screen-hub/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "789f7a783de69f2bc8dc56d7e553cd9c3339e46ae948399f37af37907a34e431"
+  url "https://github.com/astx-jp/agent-screen-hub/archive/refs/tags/v0.1.1.tar.gz"
+  sha256 "60ad26e0d6ef0d26725c1948b4590179943da486ab765b076d6fca5f919340ca"
   license "MIT"
 
   depends_on :macos

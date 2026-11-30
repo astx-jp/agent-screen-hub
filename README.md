@@ -11,7 +11,7 @@ carries on, and you can open the new one by name from your everyday Claude app. 
 the same way, and `sc run` hands a one-off job to another vendor's CLI and returns JSON. `sc` is the macOS CLI
 component behind this.
 
-**Install from source today** using the steps below. Homebrew distribution and the skills plugin are not published yet.
+Install with Homebrew or from source using the steps below. The skills plugin is not published yet.
 Linux support comes later.
 
 ## What sc adds to Claude Code
@@ -137,12 +137,13 @@ exec /absolute/path/to/node /absolute/path/to/gemini "$@"
 
 Save the wrapper, make it executable with `chmod +x`, and set `WK_GEMINI_BIN` to its absolute path.
 
-### Homebrew (planned)
+### Homebrew
 
-**Not published yet.** The planned tap repository is `astx-jp/homebrew-tap`:
+The tap repository is `astx-jp/homebrew-tap`. Current Homebrew requires `brew trust` before it loads formulae from a third-party tap:
 
 ```sh
 brew tap astx-jp/tap
+brew trust astx-jp/tap
 brew install agent-screen-hub
 sc setup
 ```

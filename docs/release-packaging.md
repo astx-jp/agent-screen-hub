@@ -1,6 +1,6 @@
 # macOS distribution and releases
 
-The public source repository is `astx-jp/agent-screen-hub` and the tap is `astx-jp/homebrew-tap`. Create and push them only after the release owner approves. The project is MIT licensed, Copyright astx-jp. The formula in `packaging/homebrew/agent-screen-hub.rb` is a template: its `v0.0.0` URL and all-zero SHA-256 must be replaced before publishing.
+The public source repository is `astx-jp/agent-screen-hub` and the tap is `astx-jp/homebrew-tap`. Create and push them only after the release owner approves. The project is MIT licensed, Copyright astx-jp. The formula in `packaging/homebrew/agent-screen-hub.rb` points at the latest released tag and its tarball SHA-256; update both for each new release.
 
 ## Release
 
@@ -15,6 +15,7 @@ After the repositories and formula are published:
 
 ```sh
 brew tap astx-jp/tap
+brew trust astx-jp/tap
 brew install agent-screen-hub
 sc setup
 # Optional, explicitly register the spawner:

@@ -106,7 +106,7 @@ class GeminiTests(unittest.TestCase):
              patch.object(wk.subprocess, 'run', side_effect=fake_run), \
              patch.object(wk, 'wait_ready', return_value=False), \
              patch.object(wk, 'quit_window') as quit_window:
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, r'sc admission-reclaim gex-1 --confirmed-stopped'):
                 self.run_main('new', 'gex')
             quit_window.assert_not_called()
         import json

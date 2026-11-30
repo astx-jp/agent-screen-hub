@@ -244,6 +244,9 @@ The app must be able to find sc, run the vendor CLI, and access the project, aut
 - No sc account is needed, but each vendor CLI must be installed and authenticated separately.
 - Headless Gemini execution (`sc run gemini`) requires configuring Gemini CLI authentication, for example through
   an environment variable such as `GEMINI_API_KEY` or `~/.gemini/settings.json`.
+- Interactive Gemini sessions (`sc new <name> --agent gemini`) also need the authentication method selected; with
+  only an environment variable, Gemini CLI stops on its method-selection screen and `sc new` times out. For an API
+  key, set `{"security": {"auth": {"selectedType": "gemini-api-key"}}}` in `~/.gemini/settings.json`.
 - Permissions differ by CLI. `sc new --agent codex` defaults to workspace-write; `--auto` uses danger-full-access.
   `sc run codex` defaults to read-only; `--auto` uses workspace-write. `sc run gemini` defaults to plan mode and
   `--auto` uses yolo mode. `sc new --agent gemini` leaves the default approval mode to Gemini; `--auto` uses yolo.

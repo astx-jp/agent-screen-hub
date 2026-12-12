@@ -112,10 +112,19 @@ class PhoneReview(unittest.TestCase):
             if sp.poll() is None:
                 sp.terminate(); sp.wait(timeout=5)
 
-    def test_readmes_explain_node_runtime(self):
-        for name in ('README.md','README.ja.md'):
-            content=(ROOT/name).read_text()
-            self.assertIn('/absolute/path/to/node',content)
-            self.assertIn('WK_GEMINI_BIN',content)
+    def test_readmes_link_to_node_runtime_in_guides(self):
+        for suffix, heading in (
+            ('.md', 'CLI paths for background jobs'),
+            ('.ja.md', 'バックグラウンド実行時の CLI 設定'),
+        ):
+            with self.subTest(suffix=suffix):
+                guide_path = f'docs/guide{suffix}'
+                anchor = heading.lower().replace(' ', '-')
+                readme = (ROOT / f'README{suffix}').read_text()
+                self.assertIn(f']({guide_path}#{anchor})', readme)
+                guide = (ROOT / guide_path).read_text()
+                self.assertIn(f'#### {heading}\n', guide)
+                self.assertIn('/absolute/path/to/node', guide)
+                self.assertIn('WK_GEMINI_BIN', guide)
 
 if __name__ == '__main__': unittest.main()

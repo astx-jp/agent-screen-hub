@@ -18,14 +18,21 @@ esac
 SH
 chmod +x "$TMP/fake/launchctl"
 "$ROOT/bin/sc" setup > "$TMP/out"
-conf="$HOME/.config/wk/projects.conf"
+conf="$HOME/.config/sc/projects.conf"
 plist="$HOME/Library/LaunchAgents/com.setup-test.sc-spawner.plist"
 staged="$HOME/.config/sc/launchagents/com.setup-test.sc-spawner.plist"
 [ -f "$conf" ]
 [ -f "$staged" ]
 [ ! -e "$plist" ]
+[ ! -e "$HOME/.config/sc/launchagents/com.setup-test.sc-mcp.plist" ]
+[ ! -e "$HOME/.config/sc/mcp-token" ]
 grep -F "$ROOT/bin/sc-spawner.sh" "$staged" >/dev/null
 ! grep -q '^bootstrap ' "$LOG"
+WK_INSTALL_BIN_DIR="$ROOT/bin" bash "$ROOT/install.sh" --render-only "$TMP/rendered" > "$TMP/out"
+mcp_plist="$TMP/rendered/com.setup-test.sc-mcp.plist"
+[ -f "$mcp_plist" ]
+grep -F "$ROOT/bin/sc-mcp" "$mcp_plist" >/dev/null
+[ ! -e "$HOME/Library/LaunchAgents" ]
 printf 'custom config\n' > "$conf"
 mkdir -p "$(dirname "$plist")"
 printf 'custom plist\n' > "$plist"
@@ -54,10 +61,10 @@ mkdir -p "$HOME"
 "$TMP/pkg/bin/sc" setup > "$TMP/out"
 grep -F "$TMP/opt/bin/sc-spawner.sh" "$HOME/.config/sc/launchagents/com.setup-test.sc-spawner.plist" >/dev/null
 export HOME="$TMP/home3"
-mkdir -p "$HOME/.config/wk"
-ln -s "$TMP/missing-config" "$HOME/.config/wk/projects.conf"
+mkdir -p "$HOME/.config/sc"
+ln -s "$TMP/missing-config" "$HOME/.config/sc/projects.conf"
 "$ROOT/bin/sc" setup > "$TMP/out"
-[ -L "$HOME/.config/wk/projects.conf" ]
+[ -L "$HOME/.config/sc/projects.conf" ]
 [ ! -e "$TMP/missing-config" ]
 export HOME="$TMP/home4"
 mkdir -p "$HOME"

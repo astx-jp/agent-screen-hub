@@ -2,17 +2,14 @@
 # Shared helpers for wk and wk-req.  This file is sourced from the real script
 # location (rather than PATH) so installed symlinks keep using the same logic.
 
-# Prefer the hub config, while preserving the former location and WK_CONF_DIR overrides.
+# Load the hub config, respecting SC_CONF_FILE and WK_CONF_DIR overrides.
 wk_load_hub_config() {
+  WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/sc}"
   local new_conf="${SC_CONF_FILE:-${WK_CONF_DIR:+$WK_CONF_DIR/sc.conf}}"
   new_conf="${new_conf:-$HOME/.config/sc/sc.conf}"
   SC_CONF_FILE="$new_conf"
   export SC_CONF_FILE
-  WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/wk}"
-  local old_conf="$WK_CONF_DIR/wk.conf"
-  if [ -f "$new_conf" ]; then . "$new_conf"
-  elif [ -f "$old_conf" ]; then . "$old_conf"
-  fi
+  if [ -f "$new_conf" ]; then . "$new_conf"; fi
 }
 
 wk_export_admission_config() {
@@ -430,7 +427,7 @@ wk_is_agy() { # $1=logical name
   case "$(cut -f3 "$file")" in agy|gemini) return 0;; *) return 1;; esac
 }
 
-wk_agy_bin() { # wk.conf can override PATH lookup for the spawner
+wk_agy_bin() { # sc.conf can override PATH lookup for the spawner
   local bin
   bin=$(command -v "${WK_AGY_BIN:-agy}") || return 1
   [[ "$bin" = /* ]] && [ -x "$bin" ] || return 1
@@ -1344,7 +1341,7 @@ wk_sid_recover() { # $1=logical name $2=exact screen id
   return 0
 }
 
-# プロジェクト対応表は ~/.config/wk/projects.conf (無ければ $WK_PROJECTS_CONF) から読む。
+# プロジェクト対応表は ~/.config/sc/projects.conf (無ければ $WK_PROJECTS_CONF) から読む。
 # 書式・例は projects.conf.example / README.md 参照。実データはこのリポジトリにはコミットしない。
 resolve_dir() { # $1=name $2=explicit-dir(optional) -> 絶対パス
   local n="$1" d="${2:-}"
@@ -2258,7 +2255,7 @@ wk_wait_for_launch() { # $1=name $2=expected dir [$3=timeout] [$4=interval] [$5=
 #   (<root>/<project>/<session-uuid>/scratchpad)をそのまま使わせ、wk は場所を渡さない。
 # - Codex 子セッション: wk_scratch.py が <root>/<project>/<wk名>/scratchpad を作る。
 # - wk 自身: 呼び出し元 Claude セッションの scratchpad/wk、無ければ <root>/wk。
-# 値は呼び出し時に評価する(wk.conf は wk-common.sh の後で読まれるため)。
+# 値は呼び出し時に評価する(sc.conf は wk-common.sh の後で読まれるため)。
 wk_spawn_base() { printf '%s\n' "${WK_SPAWN_BASE:-$HOME/.local/share/wk-spawn}"; }
 
 # --- 起動診断(launch diagnostics) ----------------------------------------------

@@ -64,7 +64,7 @@ class LaunchDiagBase(unittest.TestCase):
         generations = self.ledger / "generations"
         generations.mkdir()
         (generations / "old-binding.sid").write_text("\t".join(fields + ["recover"]) + "\n")
-        conf = self.home / ".config/wk"
+        conf = self.home / ".config/sc"
         conf.mkdir(parents=True)
         overrides = [
             "wk_session_lifecycle_state() { printf 'absent\\n'; }",
@@ -73,7 +73,7 @@ class LaunchDiagBase(unittest.TestCase):
         ]
         if wait_override:
             overrides.append("wk_wait_for_launch() { WK_LAUNCH_PID=4343; return 0; }")
-        (conf / "wk.conf").write_text("\n".join(overrides) + "\n")
+        (conf / "sc.conf").write_text("\n".join(overrides) + "\n")
         self.screen_log = self.home / "screen.log"
         self.screen_log.touch()
         self.tty_out = self.home / "tty.out"
@@ -119,6 +119,16 @@ exit 3
 
 
 class WkNewDiagTests(LaunchDiagBase):
+    def test_launch_clears_inherited_config_before_applying_explicit_account(self):
+        project, cfg = self.prepare()
+        self.env['CLAUDE_CONFIG_DIR'] = str(self.home / 'inherited')
+        self.run_wk('new', 'recover', '--exact-name', '--resume', SID,
+                    '--config-dir', str(cfg), str(project))
+        command = (self.diag_dirs()[0] / 'cmd.txt').read_text()
+        self.assertIn('env_unset: CLAUDE_CONFIG_DIR ', command)
+        self.assertIn('WK_ROOT CLAUDE_CONFIG_DIR ', command)
+        self.assertNotIn('inherited', command)
+
     def test_failed_launch_preserves_both_same_named_screens(self):
         self.check_same_name_cleanup(False)
 
@@ -150,7 +160,7 @@ exec "$REAL_SCREEN" "$@"
         self.env['REAL_SCREEN'] = real
         self.env['HIDE_SOCKET'] = str(int(hide_socket))
         fake = Path(self.env['WK_CLAUDE_BIN']); fake.write_text('#!/bin/sh\nexec /bin/sleep 120\n'); fake.chmod(0o700)
-        conf = Path(self.env['WK_CONF_DIR']) / 'wk.conf'
+        conf = Path(self.env['WK_CONF_DIR']) / 'sc.conf'
         with conf.open('a') as f:
             f.write('\nwk_wait_for_launch() { WK_LAUNCH_VERIFY_REASON=forced; return 1; }\n')
         def cleanup():
@@ -169,7 +179,7 @@ exec "$REAL_SCREEN" "$@"
 
     def test_failed_admission_commit_records_unverified_without_quit(self):
         project, cfg = self.prepare(wait_override=True)
-        conf = Path(self.env['WK_CONF_DIR']) / 'wk.conf'
+        conf = Path(self.env['WK_CONF_DIR']) / 'sc.conf'
         with conf.open('a') as f:
             f.write('\nwk_admission() { if [ "$1" = commit ]; then return 1; fi; python3 "$WK_SCRIPT_DIR/sc-admission.py" "$@"; }\n')
         result = self.run_wk('new', 'recover', '--exact-name', '--resume', SID, '--config-dir', str(cfg), str(project))
@@ -179,7 +189,7 @@ exec "$REAL_SCREEN" "$@"
 
     def test_final_verification_failure_marks_record_unverified(self):
         project, cfg = self.prepare(wait_override=True)
-        conf = Path(self.env['WK_CONF_DIR']) / 'wk.conf'
+        conf = Path(self.env['WK_CONF_DIR']) / 'sc.conf'
         with conf.open('a') as f:
             f.write('\nWK_WAIT_COUNT=0\nwk_wait_for_launch() { WK_WAIT_COUNT=$((WK_WAIT_COUNT+1)); '
                     'WK_LAUNCH_PID=4343; WK_LAUNCH_VERIFY_REASON=forced; [ "$WK_WAIT_COUNT" -eq 1 ]; }\n')

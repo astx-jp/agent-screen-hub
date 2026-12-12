@@ -19,7 +19,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 HOME_DIR="$TMP/home"
-mkdir -p "$HOME_DIR/.config/wk"
+mkdir -p "$HOME_DIR/.config/sc"
 STATE="$TMP/state"   # one file per live fake session: <logical> -> server pid
 mkdir -p "$STATE"
 

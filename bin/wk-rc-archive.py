@@ -12,7 +12,7 @@
   トークンは決して出力しない。HTTP リダイレクトは拒否する。
 
 環境変数:
-  WK_RC_ARCHIVE=0               全体を無効化
+  WK_RC_ARCHIVE=1               自動アーカイブと手動の API 呼び出しを有効化(既定は無効)
   WK_RC_API_BASE                API の base URL(既定 https://api.anthropic.com)。既定以外は WK_RC_TOKEN 必須
   WK_RC_TOKEN                   トークンを直接指定(試験用。設定時は Keychain を見ない)
   WK_RC_ARCHIVE_MAX_AGE_DAYS    掃除時、state と jsonl の両方がこの日数より古いものは対象外(既定 14)
@@ -625,8 +625,8 @@ def process_one(name: str, cse: str, ctx: dict, apply: bool, apis: dict,
 
 def cmd_run(args: argparse.Namespace) -> int:
     global DEADLINE_AT
-    if os.environ.get("WK_RC_ARCHIVE") == "0":
-        print("[]" if args.json else "SKIP (all) WK_RC_ARCHIVE=0 で無効")
+    if (args.apply or args.check_remote) and os.environ.get("WK_RC_ARCHIVE") != "1":
+        print("[]" if args.json else "SKIP (all) API 呼び出しは無効です。有効にするには WK_RC_ARCHIVE=1 を設定してください")
         return 0
     if args.deadline is not None:
         DEADLINE_AT = time.monotonic() + args.deadline

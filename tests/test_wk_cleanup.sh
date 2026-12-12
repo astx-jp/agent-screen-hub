@@ -12,7 +12,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/wk-cleanup.XXXXXX")"
 trap 'kill "${LIVE_PID:-}" 2>/dev/null || true; rm -rf "$TMP"' EXIT INT TERM
 HOME_DIR="$TMP/home"
 ROWS="$TMP/rows"
-mkdir -p "$HOME_DIR/.config/wk" "$TMP/bin"
+mkdir -p "$HOME_DIR/.config/sc" "$TMP/bin"
 
 /bin/sleep 60 & LIVE_PID=$!
 dead_pid=999999

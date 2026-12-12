@@ -17,8 +17,8 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 HOME_DIR="$TMP/home"
 PROJECT="$TMP/project"
 STATE="$TMP/state"
-mkdir -p "$HOME_DIR/.config/wk" "$PROJECT"
-printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/wk/projects.conf"
+mkdir -p "$HOME_DIR/.config/sc" "$PROJECT"
+printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/sc/projects.conf"
 printf 'draft\n' > "$STATE"
 
 FAKE_SCREEN="$TMP/fake-screen"
@@ -61,7 +61,7 @@ esac
 SH
 chmod +x "$FAKE_SCREEN"
 
-output=$(HOME="$HOME_DIR" WK_SCREEN="$FAKE_SCREEN" WK_CONF_DIR="$HOME_DIR/.config/wk" \
+output=$(HOME="$HOME_DIR" WK_SCREEN="$FAKE_SCREEN" WK_CONF_DIR="$HOME_DIR/.config/sc" \
   FAKE_STATE="$STATE" \
   "$ROOT/bin/wk" clear-draft probe 2>&1) && rc=0 || rc=$?
 [ "$rc" -eq 0 ] || {

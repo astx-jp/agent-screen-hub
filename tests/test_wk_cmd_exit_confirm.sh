@@ -20,8 +20,8 @@ STATE="$TMP/state"
 TEXT="$TMP/text"
 ENC="-${PROJECT#/}"; ENC=${ENC//\//-}
 TRANSCRIPT="$HOME_DIR/.claude/projects/$ENC/session.jsonl"
-mkdir -p "$HOME_DIR/.config/wk" "$PROJECT" "$(dirname "$TRANSCRIPT")"
-printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/wk/projects.conf"
+mkdir -p "$HOME_DIR/.config/sc" "$PROJECT" "$(dirname "$TRANSCRIPT")"
+printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/sc/projects.conf"
 printf 'empty\n' > "$STATE"
 : > "$TEXT"
 : > "$TRANSCRIPT"
@@ -73,7 +73,7 @@ esac
 SH
 chmod +x "$FAKE_SCREEN"
 
-output=$(HOME="$HOME_DIR" WK_SCREEN="$FAKE_SCREEN" WK_CONF_DIR="$HOME_DIR/.config/wk" \
+output=$(HOME="$HOME_DIR" WK_SCREEN="$FAKE_SCREEN" WK_CONF_DIR="$HOME_DIR/.config/sc" \
   FAKE_STATE="$STATE" FAKE_TEXT="$TEXT" FAKE_TRANSCRIPT="$TRANSCRIPT" \
   "$ROOT/bin/wk" cmd probe '/exit' --wait 0 2>&1) && rc=0 || rc=$?
 [ "$rc" -eq 0 ] || {

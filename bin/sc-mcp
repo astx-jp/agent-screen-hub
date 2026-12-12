@@ -1,0 +1,480 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["mcp>=2.3,<3", "uvicorn>=0.30"]
+# ///
+"""sc-mcp: Agent Screen Hub の操作を MCP ツールとして提供するサーバー。
+
+使い方:
+  sc-mcp init-token          トークンファイルを作る(既にあれば何もしない)。値は表示しない。
+  sc-mcp serve [--port N]    Streamable HTTP で 127.0.0.1 に待ち受ける(Bearer トークン必須)。
+  sc-mcp stdio               stdio で動かす(同じ Mac 上の MCP クライアント用。認証なし)。
+
+環境変数:
+  WK_MCP_TOKEN          トークン(未指定ならトークンファイルを読む)
+  WK_MCP_TOKEN_FILE     トークンファイル(既定 $WK_CONF_DIR/mcp-token または ~/.config/sc/mcp-token)
+  WK_MCP_PORT           待受ポート(既定 8765)
+  WK_MCP_ALLOWED_HOSTS  追加で受け付ける Host ヘッダー(HTTPS 転送先のホスト名。カンマ区切り)
+  WK_MCP_WK             sc 本体のパス(既定はこのファイルと同じディレクトリの sc)
+  WK_MCP_AUDIT_LOG      監査ログ(既定 ~/.local/state/wk-mcp/audit.log)
+
+外部へは 127.0.0.1 のポートを直接開かず、Tailscale Serve/Funnel 等の HTTPS 終端から転送する。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+SC_OVERRIDE = os.environ.get("WK_MCP_WK")
+SC = SC_OVERRIDE or str(HERE / "sc")
+# 既存のパス上書きは、指定した実体と同じディレクトリの wk-req を使う。
+SC_REQ = str(Path(SC).resolve().with_name("wk-req" if SC_OVERRIDE else "sc-req"))
+CONF_DIR = Path(os.environ.get("WK_CONF_DIR") or Path.home() / ".config/sc")
+TOKEN_FILE = Path(os.environ.get("WK_MCP_TOKEN_FILE") or CONF_DIR / "mcp-token")
+AUDIT_LOG = Path(os.environ.get("WK_MCP_AUDIT_LOG") or Path.home() / ".local/state/wk-mcp/audit.log")
+DEFAULT_PORT = 8765
+MAX_OUTPUT = 20000
+
+# 先頭は英数字か _(sc の名前規則に合わせる)。- や . で始まる名前・/ を含む名前は拒否する。
+NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+# sc cmd が本文から取り除いてしまう語。本文として送れないので拒否する。
+CMD_RESERVED = {"--wait", "--force", "--no-queue"}
+AGENTS = {"claude", "codex", "gemini", "agy"}
+# 監査ログに中身を残さず長さだけ記録する引数(送信文・初回指示)。
+REDACT_KEYS = {"text", "prompt"}
+# wk_new の上限。sc-req は spawner 待ち300秒+起動確認+初回指示送信(既定120秒+再試行)で450秒を超えうる。
+WK_NEW_TIMEOUT = 600
+# 子プロセスへ渡さない環境変数。
+CHILD_ENV_DROP = {"WK_MCP_TOKEN"}
+
+_locks_guard = threading.Lock()
+_session_locks: dict[str, threading.Lock] = {}
+
+
+class ToolError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- 共通処理
+
+def check_name(name: str) -> str:
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise ToolError(f"invalid session name: {name!r} (英数字・. _ - のみ、先頭は英数字か _)")
+    return name
+
+
+def session_lock(name: str) -> threading.Lock:
+    """同じセッションへの入力操作(cmd/select/kill)を直列にする。sc cmd の空欄確認→貼り付け→Enter
+    の間に別の呼び出しが割り込むと、screen のレジスタを上書きしたり2つの文が混ざったりするため。"""
+    with _locks_guard:
+        return _session_locks.setdefault(name, threading.Lock())
+
+
+def clip(text: str, limit: int = MAX_OUTPUT) -> str:
+    if len(text) <= limit:
+        return text
+    return f"...(先頭 {len(text) - limit} 文字を省略)\n" + text[-limit:]
+
+
+def _redact(args: dict[str, Any]) -> dict[str, Any]:
+    out = {}
+    for k, v in args.items():
+        if k in REDACT_KEYS and isinstance(v, str):
+            out[k] = f"<{len(v)} chars>"
+        elif isinstance(v, str):
+            out[k] = v[:200]
+        else:
+            out[k] = v
+    return out
+
+
+def audit(tool: str, args: dict[str, Any], rc: int | None, error: str | None = None) -> None:
+    try:
+        AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "tool": tool,
+               "args": _redact(args), "rc": rc}
+        if error:
+            rec["error"] = error[:300]
+        fd = os.open(AUDIT_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _decode(b: bytes | None) -> str:
+    return (b or b"").decode("utf-8", errors="replace")
+
+
+def run(argv: list[str], timeout: float, tool: str, args: dict[str, Any],
+        limit: int | None = MAX_OUTPUT) -> dict[str, Any]:
+    """argv を shell を通さず実行し、終了コードと出力を返す。limit=None なら stdout を切らない。
+
+    子は新しいプロセスグループで起動し、時間切れの時はグループごと止める(孫が出力を握ったまま
+    残って待ち続けるのを防ぐ)。"""
+    env = {k: v for k, v in os.environ.items() if k not in CHILD_ENV_DROP}
+    env["PAGER"] = "cat"
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=env, start_new_session=True)
+    try:
+        out_b, err_b = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            out_b, err_b = p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            out_b, err_b = p.communicate()
+        audit(tool, args, None, error="timeout")
+        return {"exit_code": None, "timed_out": True, "timeout_sec": timeout,
+                "stdout": clip(_decode(out_b)), "stderr": clip(_decode(err_b), 4000)}
+    audit(tool, args, p.returncode)
+    out = _decode(out_b)
+    return {"exit_code": p.returncode, "stdout": out if limit is None else clip(out, limit),
+            "stderr": clip(_decode(err_b), 4000)}
+
+
+def brief_session(s: dict[str, Any]) -> dict[str, Any]:
+    tui = s.get("tui") or {}
+    return {
+        "name": s.get("name"),
+        "state": s.get("state"),
+        "attention_required": s.get("attention_required"),
+        "input_safe": s.get("input_safe"),
+        "choice": tui.get("choice"),
+        "input": (tui.get("input") or {}).get("preview"),
+        "busy": (tui.get("busy") or {}).get("marker"),
+        "cwd": (s.get("hook") or {}).get("cwd"),
+    }
+
+
+# ---------------------------------------------------------------- ツール本体
+# MCP に依存しない関数として書き、テストから直接呼べるようにする。
+
+def wk_status(names: list[str] | None = None, match: str | None = None,
+              brief: bool = True) -> dict[str, Any]:
+    argv = [SC, "status", "--json"]
+    if match:
+        if match.startswith("-"):
+            raise ToolError("match must not start with '-'")
+        argv += ["--match", match]
+    argv += [check_name(n) for n in (names or [])]
+    res = run(argv, 300, "wk_status", {"names": names, "match": match, "brief": brief}, limit=None)
+    try:
+        data = json.loads(res["stdout"])
+    except json.JSONDecodeError:
+        res["stdout"] = clip(res["stdout"])
+        return res
+    sessions = data.get("sessions", []) if isinstance(data, dict) else data
+    if brief:
+        sessions = [brief_session(s) for s in sessions]
+    res["stdout"] = ""
+    res["sessions"] = sessions
+    return res
+
+
+def wk_ls() -> dict[str, Any]:
+    return run([SC, "ls"], 60, "wk_ls", {})
+
+
+def wk_capture(name: str, history: bool = False, max_chars: int = 8000) -> dict[str, Any]:
+    argv = [SC, "capture", check_name(name)] + (["--history"] if history else [])
+    res = run(argv, 30, "wk_capture", {"name": name, "history": history})
+    res["stdout"] = clip(res["stdout"], max(500, min(int(max_chars), MAX_OUTPUT)))
+    return res
+
+
+def wk_cmd(name: str, text: str, wait: int = 0, force: bool = False,
+           no_queue: bool = False) -> dict[str, Any]:
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("text is empty")
+    if text.strip() in CMD_RESERVED:
+        raise ToolError(f"text {text.strip()!r} is reserved by sc cmd")
+    wait = max(0, min(int(wait), 600))
+    argv = [SC, "cmd", check_name(name), text, "--wait", str(wait)]
+    if force:
+        argv.append("--force")
+    if no_queue:
+        argv.append("--no-queue")
+    with session_lock(name):
+        return run(argv, wait + 90, "wk_cmd",
+                   {"name": name, "text": text, "wait": wait, "force": force,
+                    "no_queue": no_queue})
+
+
+def wk_select(name: str, option: int) -> dict[str, Any]:
+    option = int(option)
+    if not 1 <= option <= 99:
+        raise ToolError("option must be 1..99")
+    argv = [SC, "select", check_name(name), str(option)]
+    with session_lock(name):
+        return run(argv, 60, "wk_select", {"name": name, "option": option})
+
+
+def wk_new(name: str, directory: str | None = None, agent: str | None = None,
+           auto: bool = False, prompt: str | None = None) -> dict[str, Any]:
+    """agent を省くとプロジェクト設定の既定(sc-req の既定)に従う。"""
+    argv = [SC_REQ, check_name(name)]
+    if agent is not None:
+        if agent not in AGENTS:
+            raise ToolError(f"agent must be one of {sorted(AGENTS)}")
+        argv += ["--agent", agent]
+    if auto:
+        argv.append("--auto")
+    tmpdir = None
+    try:
+        if prompt:
+            tmpdir = subprocess.check_output(
+                ["/bin/bash", "-c", '. "$1"; wk_mktemp_d sc-mcp', "sc-mcp", str(HERE / "wk-common.sh")],
+                env={k: v for k, v in os.environ.items() if k not in CHILD_ENV_DROP},
+                text=True,
+            ).removesuffix("\n")
+            pf = Path(tmpdir) / "prompt.txt"
+            pf.write_text(prompt, encoding="utf-8")
+            argv += ["--prompt-file", str(pf)]
+        if directory:
+            d = Path(directory).expanduser()
+            if not d.is_absolute() or not d.is_dir():
+                raise ToolError(f"directory must be an existing absolute path: {directory}")
+            argv.append(str(d))
+        res = run(argv, WK_NEW_TIMEOUT, "wk_new",
+                  {"name": name, "directory": directory, "agent": agent, "auto": auto,
+                   "prompt": prompt or ""})
+        if res.get("timed_out"):
+            res["hint"] = ("時間切れ。セッションは起動済みで初回指示も送られている可能性がある。"
+                           "再実行する前に wk_status で確かめること(再実行すると -N 採番で別セッションになる)")
+        return res
+    finally:
+        if tmpdir:
+            for p in Path(tmpdir).iterdir():
+                p.unlink()
+            os.rmdir(tmpdir)
+
+
+def wk_kill(name: str) -> dict[str, Any]:
+    argv = [SC, "kill", check_name(name)]
+    with session_lock(name):
+        return run(argv, 90, "wk_kill", {"name": name})
+
+
+# ---------------------------------------------------------------- MCP 登録
+
+INSTRUCTIONS = """\
+このサーバーは、ユーザーの Mac 上で Agent Screen Hub が動かしている Claude Code / Codex / Gemini / Antigravity の
+作業セッションを操作する。ここで送った文は、そのまま Mac 上の AI エージェントへの指示になる。
+
+基本の流れ
+- 操作の前に、必ず wk_status で対象セッションの状態を確かめる。
+  state: idle=入力待ち / busy=処理中 / waiting_choice=選択ダイアログ表示中 /
+  input_pending=入力欄に未送信の文がある / background=裏で作業中 / unknown=判定不能 / dead=停止
+- 画面の中身を知りたい時は wk_capture を使う。過去の流れまで要る時だけ history=true。
+
+指示を送る(wk_cmd)
+- 文やスラッシュコマンド(/compact など)を送る。返事を読みたい時は wait に秒数(例: 120)。送るだけなら 0。
+- busy 中に送ると予約され「QUEUED」が返る。失敗ではない。
+- waiting_choice のセッションには使えない(wk_select を使う)。
+
+選択ダイアログ(wk_select)
+- 何を選ぶかは必ずユーザーに聞く。自分で選ばない。
+- wk_capture で選択肢を読み、そのままユーザーに見せ、ユーザーが選んだ番号だけを押す。
+
+新しいセッション(wk_new)
+- directory は Mac 上の絶対パス。prompt に最初の指示を入れられる。起動には最大数分かかる。
+- 時間切れでも起動済みのことがある。再実行の前に wk_status で確かめる
+  (再実行すると名前に -2 などが付いた別セッションが増える)。
+
+終了(wk_kill)
+- 終了する前に、対象のセッション名をユーザーに確かめる。終了した会話は Mac 側で戻せる。
+
+してはいけないこと
+- パスワード・APIキー・トークンを wk_cmd の text や wk_new の prompt に書かない。
+- ユーザーが頼んでいないセッションを操作しない。
+
+迷ったら wk_guide を呼ぶと、この説明をもう一度読める。"""
+
+
+def build_server():
+    from mcp.server.mcpserver import MCPServer
+    from mcp.types import ToolAnnotations
+
+    ro = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+    write = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+    destructive = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+    # MCP クライアントが参照するサーバー名と wk_* ツール名は既存の接続と同じにする。
+    srv = MCPServer(name="wk", instructions=INSTRUCTIONS)
+
+    import inspect
+
+    from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+    def wrap(fn):
+        """入力の拒否・非0終了・時間切れを MCP のエラー(isError=true)として返す。"""
+        def inner(*a, **kw):
+            try:
+                res = fn(*a, **kw)
+            except ToolError as e:
+                audit(fn.__name__, kw, None, error=f"rejected: {e}")
+                raise McpToolError(str(e)) from None
+            if res.get("timed_out") or res.get("exit_code") not in (0, None):
+                raise McpToolError(json.dumps(res, ensure_ascii=False))
+            return res
+        inner.__name__ = fn.__name__
+        inner.__doc__ = fn.__doc__
+        inner.__annotations__ = fn.__annotations__
+        inner.__signature__ = inspect.signature(fn)
+        return inner
+
+    def wk_guide() -> dict[str, Any]:
+        return {"guide": INSTRUCTIONS}
+
+    srv.tool(description="このサーバーの使い方と守る決まりを返す。最初の操作の前か、迷った時に呼ぶ。",
+             annotations=ro)(wk_guide)
+    srv.tool(description="セッション一覧と状態(JSON)。操作の前に必ずこれで状態を確かめる。"
+             "names で絞るか match に glob を渡す。"
+             "state: idle=入力待ち / busy=処理中 / waiting_choice=選択ダイアログ表示中(wk_select を使う) / "
+             "input_pending=未送信の文あり / background=裏で作業中 / unknown / dead=停止。"
+             "brief=false で全項目。全件は1件あたり十数秒かかることがある。",
+             annotations=ro)(wrap(wk_status))
+    srv.tool(description="sc ls の人間向け一覧(テキスト)。", annotations=ro)(wrap(wk_ls))
+    srv.tool(description="セッション画面のテキストを取得。選択ダイアログの選択肢を読む時もこれ。"
+             "history=true でスクロールバック込み。",
+             annotations=ro)(wrap(wk_capture))
+    srv.tool(description="セッションへ文またはスラッシュコマンドを送る。送った文は Mac 上の AI エージェントへの"
+             "指示になる。wait 秒まで返事を待って読み戻す(0=送るだけ)。busy 中は予約され QUEUED が返る"
+             "(失敗ではない)。waiting_choice のセッションには使えない。"
+             "パスワード・APIキー・トークンを text に書かない。",
+             annotations=write)(wrap(wk_cmd))
+    srv.tool(description="選択ダイアログの option 番目を押す。何を選ぶかは必ずユーザーに聞き、"
+             "ユーザーが選んだ番号だけを押す。自分で選ばない。選択肢は wk_capture で読んでそのまま見せる。",
+             annotations=write)(wrap(wk_select))
+    srv.tool(description="新しいセッションを起動する。name は自動で -N 採番される。directory は Mac 上の絶対パス。"
+             "prompt を渡すと起動後に最初の指示として送る(パスワード・キーは書かない)。最大5分ほどかかる。"
+             "時間切れでも起動済みのことがあるので、再実行の前に wk_status で確かめる。",
+             annotations=write)(wrap(wk_new))
+    srv.tool(description="セッションを終了する(/exit を送ってから閉じる)。実行前に対象のセッション名を"
+             "ユーザーに確かめる。会話は Mac 側の台帳に残り sc restart で戻せる。",
+             annotations=destructive)(wrap(wk_kill))
+    return srv
+
+
+# ---------------------------------------------------------------- 認証つき HTTP
+
+def load_token() -> str:
+    tok = os.environ.get("WK_MCP_TOKEN", "").strip()
+    if not tok and TOKEN_FILE.exists():
+        if TOKEN_FILE.stat().st_mode & 0o077:
+            sys.exit(f"sc-mcp: {TOKEN_FILE} は他ユーザーから読めます。chmod 600 してください")
+        tok = TOKEN_FILE.read_text().strip()
+    if len(tok) < 32:
+        sys.exit(f"sc-mcp: トークンがありません(32文字以上)。`sc-mcp init-token` で {TOKEN_FILE} を作ってください")
+    return tok
+
+
+class BearerAuth:
+    """Authorization: Bearer <token> が一致しない HTTP 要求を 401 で落とす ASGI ラッパー。"""
+
+    UNAUTH_LOG_INTERVAL = 60  # 401 の監査記録は60秒に1行(件数つき)に間引く
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.expected = f"Bearer {token}".encode()
+        self._unauth_count = 0
+        self._unauth_logged_at = 0.0
+
+    def _log_unauthorized(self, scope) -> None:
+        self._unauth_count += 1
+        now = time.monotonic()
+        if now - self._unauth_logged_at >= self.UNAUTH_LOG_INTERVAL:
+            audit("http_unauthorized", {"path": scope.get("path", ""),
+                                        "count_since_last": self._unauth_count}, 401)
+            self._unauth_count = 0
+            self._unauth_logged_at = now
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            # websocket 等は使わない。既定で拒否する。
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            return
+        if scope["type"] == "http":
+            got = dict(scope.get("headers") or []).get(b"authorization", b"")
+            if not hmac.compare_digest(got, self.expected):
+                self._log_unauthorized(scope)
+                await send({"type": "http.response.start", "status": 401,
+                            "headers": [(b"content-type", b"application/json"),
+                                        (b"www-authenticate", b"Bearer")]})
+                await send({"type": "http.response.body", "body": b'{"error":"unauthorized"}'})
+                return
+        await self.app(scope, receive, send)
+
+
+def build_http_app(token: str, port: int):
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
+    extra = [h.strip() for h in os.environ.get("WK_MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    hosts += extra
+    sec = TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts,
+                                    allowed_origins=[f"https://{h}" for h in extra])
+    app = build_server().streamable_http_app(transport_security=sec, host="127.0.0.1")
+    return BearerAuth(app, token)
+
+
+def cmd_init_token() -> None:
+    # LaunchAgent のログ出力先。launchd は無いディレクトリを作らず起動に失敗するため先に作る。
+    AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    if TOKEN_FILE.exists():
+        print(f"既にあります: {TOKEN_FILE}")
+        return
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(secrets.token_urlsafe(32) + "\n")
+    print(f"作成しました: {TOKEN_FILE} (値は表示しません)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="sc-mcp")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("init-token")
+    sp = sub.add_parser("serve")
+    sp.add_argument("--port", type=int, default=int(os.environ.get("WK_MCP_PORT", DEFAULT_PORT)))
+    sub.add_parser("stdio")
+    a = ap.parse_args()
+    if a.cmd == "init-token":
+        cmd_init_token()
+    elif a.cmd == "stdio":
+        build_server().run("stdio")
+    elif a.cmd == "serve":
+        import uvicorn
+        uvicorn.run(build_http_app(load_token(), a.port), host="127.0.0.1", port=a.port,
+                    log_level="warning")
+    else:
+        ap.print_help()
+
+
+if __name__ == "__main__":
+    main()

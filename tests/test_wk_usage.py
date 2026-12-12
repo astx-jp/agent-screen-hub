@@ -84,7 +84,7 @@ class UsageTests(unittest.TestCase):
 
     def test_explicit_config_record_wins_over_changed_projects_conf(self):
         self.record("custom-1", self.account)
-        config = self.home / ".config/wk/projects.conf"
+        config = self.home / ".config/sc/projects.conf"
         config.parent.mkdir(parents=True)
         config.write_text(f"custom|{self.home}/project|claude|{self.home}/different\n")
         self.transcript(self.account, "recorded-account", "session", 2000)

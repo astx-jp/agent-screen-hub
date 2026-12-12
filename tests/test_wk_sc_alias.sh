@@ -24,7 +24,8 @@ done
 cmp "$TMP/sc-req.out" "$TMP/wk-req.out"
 cmp "$TMP/sc-req.err" "$TMP/wk-req.err"
 bash "$ROOT/install.sh" --link > "$TMP/install.out"
-for name in sc sc-req; do
+[ "$(readlink "$ROOT/bin/wk-mcp")" = sc-mcp ]
+for name in sc sc-req sc-mcp wk-mcp; do
   [ -L "$TMP/bin/$name" ]
   [ "$(readlink "$TMP/bin/$name")" = "$ROOT/bin/$name" ]
   [ -x "$TMP/bin/$name" ]

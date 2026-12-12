@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Atomic admission and ancestry for sc-managed sessions."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -46,14 +47,19 @@ def read(path, default):
     except FileNotFoundError:
         return default
 
-def write(path, data):
+@contextmanager
+def stage_write(path, data):
     fd, tmp = tempfile.mkstemp(prefix='.admission-', dir=str(path.parent))
     try:
         with os.fdopen(fd, 'w') as f:
             json.dump(data, f, sort_keys=True)
-        os.replace(tmp, path)
+        yield tmp
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
+
+def write(path, data):
+    with stage_write(path, data) as tmp:
+        os.replace(tmp, path)
 
 def screen_names(include_gemini=False):
     screen = os.environ.get('WK_SCREEN', '/usr/bin/screen')
@@ -84,7 +90,7 @@ def screen_names(include_gemini=False):
     if include_gemini:
         lines += [line for line in p.stdout.splitlines() if re.match(r'^\s*\d+\.wkg-[A-Za-z0-9_-]+(?=\s|$)', line)]
     for line in lines:
-        match = re.match(r'^\s*(\d+)\.(?:wk|rc|wkg)-([A-Za-z0-9_-]+)(?=\s|$)', line)
+        match = re.match(r'^\s*(\d+)\.(?:wk|rc|wkg)-([A-Za-z0-9._-]+)(?=\s|$)', line)
         if not match: continue
         pid, name = int(match.group(1)), match.group(2)
         if include_gemini and re.match(r'^\s*\d+\.wkg-', line):
@@ -125,10 +131,30 @@ def ctx():
         return caller()
     return caller()
 
+def rename(tree_path, tree, reservations, lock, old, new):
+    if not old or old == new or not re.fullmatch(r'[A-Za-z0-9._-]+', new):
+        raise ValueError('rename requires distinct valid names')
+    if new in tree or any(r['name'].casefold() in (old.casefold(), new.casefold()) for r in reservations.values()):
+        print('REFUSED: admission ledger already has the target name or a pending launch', file=sys.stderr)
+        return 2
+    command = ['/bin/bash', '-c', sys.stdin.read(), 'sc rename', str(Path(__file__).with_name('wk-common.sh')), old, new]
+    # Keep the lock held until the shell finishes, even if this process is interrupted.
+    def run(staged):
+        result = subprocess.run([*command, staged, str(tree_path)], stdin=subprocess.DEVNULL,
+                                pass_fds=(lock.fileno(),))
+        return result.returncode if result.returncode >= 0 else 128 - result.returncode
+
+    if old not in tree:
+        return run('')
+    tree[new] = tree.pop(old)
+    with stage_write(tree_path, tree) as staged:
+        return run(staged)
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['context', 'check', 'reserve', 'commit', 'release', 'unverified', 'mark-unverified', 'reclaim', 'unverified-names'])
+    parser.add_argument('action', choices=['context', 'check', 'reserve', 'commit', 'release', 'unverified', 'mark-unverified', 'reclaim', 'unverified-names', 'rename'])
     parser.add_argument('--name', default='')
+    parser.add_argument('--new-name', default='')
     parser.add_argument('--agent', default='claude')
     parser.add_argument('--owner', type=int, default=0)
     parser.add_argument('--token', default='')
@@ -172,13 +198,15 @@ def main():
             if (not all(isinstance(record.get(k), str) for k in ('name', 'agent', 'parent', 'root'))
                     or type(record.get('depth')) is not int or record['depth'] < 0):
                 raise ValueError('invalid reservation record')
+        if args.action == 'rename':
+            return rename(tree_path, tree, reservations, lock, args.name, args.new_name)
         if args.action == 'unverified-names':
             for name, record in tree.items():
                 if record.get('unverified') is True: print(name)
             for record in reservations.values(): print(record['name'])
             return 0
         if args.action == 'reclaim':
-            if not args.confirmed_stopped or not re.fullmatch(r'[A-Za-z0-9_-]+', args.name):
+            if not args.confirmed_stopped or not re.fullmatch(r'[A-Za-z0-9._-]+', args.name):
                 raise ValueError('reclaim requires a valid name and --confirmed-stopped')
             if any(name == args.name for _, name in screen_names(include_gemini=True)):
                 raise ValueError('screen still present; reclaim refused')

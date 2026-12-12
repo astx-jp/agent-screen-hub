@@ -29,9 +29,9 @@ export WK_SCRATCH_ROOT="$TMP/scratch"
 
 HOME_DIR="$TMP/home"
 PROJECT="$TMP/project"
-mkdir -p "$HOME_DIR/.config/wk" "$PROJECT"
+mkdir -p "$HOME_DIR/.config/sc" "$PROJECT"
 PROJECT="$(cd "$PROJECT" && pwd -P)"
-printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/wk/projects.conf"
+printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/sc/projects.conf"
 ENC="-${PROJECT#/}"; ENC=${ENC//\//-}
 PDIR="$HOME_DIR/.claude/projects/$ENC"
 mkdir -p "$PDIR"
@@ -132,7 +132,7 @@ chmod +x "$FAKE_SCREEN"
 run_cmd() {
   # WK_PROJECTS_CONF is set explicitly (not via WK_CONF_DIR) so this test does
   # not silently fall back to a real, already-exported WK_PROJECTS_CONF.
-  HOME="$HOME_DIR" WK_PROJECTS_CONF="$HOME_DIR/.config/wk/projects.conf" WK_SCREEN="$FAKE_SCREEN" \
+  HOME="$HOME_DIR" WK_PROJECTS_CONF="$HOME_DIR/.config/sc/projects.conf" WK_SCREEN="$FAKE_SCREEN" \
     FAKE_ALIVE="$ALIVE" FAKE_COMPOSER_BUF="$COMPOSER_BUF" FAKE_TEXT_CAPTURE="$TEXT_CAPTURE" \
     FAKE_TRANSCRIPT="$TRANSCRIPT" WK_STATE_DIR="$STATE_DIR" \
     "$@"

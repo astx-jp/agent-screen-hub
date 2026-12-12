@@ -11,7 +11,7 @@ export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.
 # when unset/null, so an inherited non-empty value silently overrides every
 # WK_CONF_DIR="$HOME_DIR/..." below and this test resolves real sessions
 # instead of the fixtures (2026-10-02, observed via WK_PROJECTS_CONF already
-# set to ~/.config/wk/projects.conf in this environment).
+# set to ~/.config/sc/projects.conf in this environment).
 WK_PROJECTS_CONF=""
 
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,8 +29,8 @@ TEXT="$TMP/text"
 CONTROL_C_COUNT="$TMP/control-c-count"
 ENC=$(wk_encode_project_key "$PROJECT")
 TRANSCRIPT="$HOME_DIR/.claude/projects/$ENC/session.jsonl"
-mkdir -p "$HOME_DIR/.config/wk" "$PROJECT" "$(dirname "$TRANSCRIPT")" "$TMP/bin"
-printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/wk/projects.conf"
+mkdir -p "$HOME_DIR/.config/sc" "$PROJECT" "$(dirname "$TRANSCRIPT")" "$TMP/bin"
+printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/sc/projects.conf"
 : > "$TEXT"
 : > "$TRANSCRIPT"
 printf '0\n' > "$CONTROL_C_COUNT"
@@ -91,7 +91,7 @@ SH
 chmod +x "$FAKE_SCREEN"
 
 run_force() {
-  HOME="$HOME_DIR" WK_CONF_DIR="$HOME_DIR/.config/wk" WK_SCREEN="$FAKE_SCREEN" \
+  HOME="$HOME_DIR" WK_CONF_DIR="$HOME_DIR/.config/sc" WK_SCREEN="$FAKE_SCREEN" \
     FAKE_STATE="$STATE" FAKE_TEXT="$TEXT" FAKE_TRANSCRIPT="$TRANSCRIPT" \
     FAKE_CONTROL_C_COUNT="$CONTROL_C_COUNT" FAKE_ALIVE="$TMP/alive" PATH="$TMP/bin:$PATH" \
     "$ROOT/bin/wk" cmd probe --force --wait 0 'force probe'
@@ -157,7 +157,7 @@ printf '%s\t%s\t-\tlaunch\n' "$archive_sid" "$PROJECT" > "$HOME_DIR/.local/share
 printf 'draft\n' > "$STATE"
 printf '0\n' > "$CONTROL_C_COUNT"
 printf '1\n' > "$TMP/alive"
-HOME="$HOME_DIR" WK_CONF_DIR="$HOME_DIR/.config/wk" WK_SCREEN="$FAKE_SCREEN" \
+HOME="$HOME_DIR" WK_CONF_DIR="$HOME_DIR/.config/sc" WK_SCREEN="$FAKE_SCREEN" \
   FAKE_STATE="$STATE" FAKE_TEXT="$TEXT" FAKE_TRANSCRIPT="$(dirname "$TRANSCRIPT")/$archive_sid.jsonl" \
   FAKE_CONTROL_C_COUNT="$CONTROL_C_COUNT" FAKE_ALIVE="$TMP/alive" FAKE_SCREEN_NAME="$archive_name" PATH="$TMP/bin:$PATH" \
   "$ROOT/bin/wk" archive --apply --force "$archive_name" > "$TMP/archive.out" 2> "$TMP/archive.err"
@@ -165,7 +165,7 @@ assert_count 1
 grep -Fq "ARCHIVED $archive_name" "$TMP/archive.out" || {
   echo 'FAIL: archive --force did not archive its explicit session' >&2; exit 1;
 }
-if HOME="$HOME_DIR" WK_CONF_DIR="$HOME_DIR/.config/wk" WK_SCREEN="$FAKE_SCREEN" \
+if HOME="$HOME_DIR" WK_CONF_DIR="$HOME_DIR/.config/sc" WK_SCREEN="$FAKE_SCREEN" \
   FAKE_STATE="$STATE" FAKE_TEXT="$TEXT" FAKE_TRANSCRIPT="$TRANSCRIPT" \
   FAKE_CONTROL_C_COUNT="$CONTROL_C_COUNT" FAKE_ALIVE="$TMP/alive" PATH="$TMP/bin:$PATH" \
   "$ROOT/bin/wk" archive --apply --force > "$TMP/archive-no-name.out" 2> "$TMP/archive-no-name.err"; then

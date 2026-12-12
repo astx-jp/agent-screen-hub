@@ -15,7 +15,7 @@ rc kill <child> や pkill -f "remote-control --name <child≠RC_NAME>" は誤爆
 フラグが出ないため bridged 判定を漏らす（rc 起動窓なら確実に効く）。
 
 RC_NAME(ホスト表示名)と launchd label 接頭辞はユーザー固有値なので、
-sc.conf（旧 wk.conf にフォールバック）の RC_NAME と $USER から自動導出する(bin/_lib.sh の
+sc.conf の RC_NAME と $USER から自動導出する(bin/_lib.sh の
 LABEL_PREFIX 導出規則と同じ: com.$(USERの英数字以外を'-'に置換))。
 """
 import sys, os, json, re, subprocess
@@ -23,9 +23,8 @@ import sys, os, json, re, subprocess
 
 def _load_rc_name():
     """ホストと同じ設定優先順位で RC_NAME を解決する。"""
-    conf_dir = os.environ.get("WK_CONF_DIR", os.path.expanduser("~/.config/wk"))
-    new_path = os.environ.get("SC_CONF_FILE") or (os.path.join(conf_dir, "sc.conf") if os.environ.get("WK_CONF_DIR") else os.path.expanduser("~/.config/sc/sc.conf"))
-    conf_path = new_path if os.path.isfile(new_path) else os.path.join(conf_dir, "wk.conf")
+    conf_dir = os.environ.get("WK_CONF_DIR", os.path.expanduser("~/.config/sc"))
+    conf_path = os.environ.get("SC_CONF_FILE") or os.path.join(conf_dir, "sc.conf")
     # Trust host-current only if the PID still runs this named host.
     try:
         with open(os.path.expanduser("~/.local/share/claude-remote-control/host-current")) as f:

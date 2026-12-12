@@ -317,8 +317,10 @@ def start(args):
     a = parser.parse_intermixed_args(args)
     validate_name(a.name)
     configured_dir, _, config_dir, _ = codex.project(a.name)
-    if a.config_dir or config_dir:
-        raise ValueError('Claude config_dir cannot be used for Gemini; Gemini uses the API key in Keychain')
+    if a.config_dir:
+        raise ValueError('--config-dir is not supported for Gemini: Gemini CLI keeps a saved API key in a fixed Keychain item, so a separate directory does not switch accounts')
+    if config_dir:
+        print(f'WARNING {a.name}: Gemini ignores projects.conf config_dir; using the default account', file=sys.stderr)
     if a.sandbox:
         raise ValueError('--sandbox is not supported for Gemini')
     if a.cont or a.fork:
@@ -344,7 +346,7 @@ def start(args):
         if a.resume and any(r['session_id'] == a.resume for r in existing.values()):
             raise ValueError('resume ID is already bound; use sc restart for its registered name')
         record = {'agent': 'gemini', 'name': name, 'session_id': a.resume or str(uuid.uuid4()),
-                  'cwd': cwd, 'approval_mode': 'yolo' if a.auto else 'default', 'stopped': False}
+                  'cwd': cwd, 'project_name': a.name, 'approval_mode': 'yolo' if a.auto else 'default', 'stopped': False}
         with codex.Admission(name, 'gemini') as admission:
             record['wk_child'] = admission.child
             admission.attempted = True
@@ -439,6 +441,17 @@ def operate(command, args, record):
                 raise ValueError('usage: sc restart <gemini-name> (registered cwd is retained)')
             if alive(name):
                 raise ValueError('Gemini is running; sc kill it before restarting')
+            project_names = {name, record.get('project_name', name)}
+            if 'project_name' not in record:
+                # Older records did not retain the allocation name. Check a
+                # possible numbered base conservatively instead of ignoring it.
+                base = re.fullmatch(r'(.+)-[0-9]+(?:_.+)?', name)
+                if base:
+                    project_names.add(base.group(1))
+            for project_name in project_names:
+                if codex.project(project_name)[2]:
+                    print(f'WARNING {name}: Gemini ignores projects.conf config_dir; using the recorded account', file=sys.stderr)
+                    break
             with codex.Admission(name, 'gemini', restart=True) as admission:
                 record['wk_child'] = admission.child
                 admission.attempted = True

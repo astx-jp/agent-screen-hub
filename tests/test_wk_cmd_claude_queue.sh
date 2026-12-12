@@ -18,8 +18,8 @@ TEXT="$TMP/text"
 COUNT="$TMP/stuff-count"
 ENC=$(wk_encode_project_key "$PROJECT")
 TRANSCRIPT="$HOME_DIR/.claude/projects/$ENC/session.jsonl"
-mkdir -p "$HOME_DIR/.config/wk" "$PROJECT" "$(dirname "$TRANSCRIPT")" "$TMP/bin"
-printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/wk/projects.conf"
+mkdir -p "$HOME_DIR/.config/sc" "$PROJECT" "$(dirname "$TRANSCRIPT")" "$TMP/bin"
+printf 'probe|%s|claude\n' "$PROJECT" > "$HOME_DIR/.config/sc/projects.conf"
 : > "$TEXT"
 : > "$TRANSCRIPT"
 printf '0\n' > "$COUNT"
@@ -68,7 +68,7 @@ SH
 chmod +x "$FAKE_SCREEN"
 
 run_cmd() {
-  HOME="$HOME_DIR" WK_CONF_DIR="$HOME_DIR/.config/wk" WK_SCREEN="$FAKE_SCREEN" \
+  HOME="$HOME_DIR" WK_CONF_DIR="$HOME_DIR/.config/sc" WK_SCREEN="$FAKE_SCREEN" \
     FAKE_STATE="$STATE" FAKE_TEXT="$TEXT" FAKE_COUNT="$COUNT" PATH="$TMP/bin:$PATH" \
     "$ROOT/bin/wk" cmd probe "$@"
 }

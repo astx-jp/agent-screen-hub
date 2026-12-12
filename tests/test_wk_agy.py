@@ -111,7 +111,7 @@ class AgyTests(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         self.project = self.home / "project with spaces"
         self.project.mkdir()
-        self.conf = self.home / ".config/wk"
+        self.conf = self.home / ".config/sc"
         self.conf.mkdir(parents=True)
         self.projects = self.conf / "projects.conf"
         self.projects.write_text(f"configured,alias|{self.project}|agy\n")
@@ -135,7 +135,7 @@ class AgyTests(unittest.TestCase):
 
         # The screen stand-in has no tty or process tree. The verifier must
         # still select the agy executable and observe the cwd used by the stub.
-        (self.conf / "wk.conf").write_text(
+        (self.conf / "sc.conf").write_text(
             'wk_find_claude_pid() { [ "$2" = "$WK_AGY_BIN" ] && echo 42421; }\n'
             'wk_find_named_claude_pid() { return 1; }\n'
             'wk_pid_cwd() { python3 -c \'import json, pathlib; '
@@ -207,7 +207,7 @@ class AgyTests(unittest.TestCase):
         for failure in ('verify', 'commit'):
             with self.subTest(failure=failure):
                 name = 'failed-' + failure
-                with (self.conf / 'wk.conf').open('a') as f:
+                with (self.conf / 'sc.conf').open('a') as f:
                     if failure == 'verify':
                         f.write('\nwk_wait_for_launch() { WK_LAUNCH_VERIFY_REASON=forced; return 1; }\n')
                     else:
@@ -222,7 +222,7 @@ class AgyTests(unittest.TestCase):
 
     def test_sid_failure_does_not_kill_an_unidentified_screen(self):
         self.env['FAKE_OTHER_SCREEN'] = '42422.wk-collision'
-        with (self.conf / 'wk.conf').open('a') as f:
+        with (self.conf / 'sc.conf').open('a') as f:
             f.write('\nwk_sid_publish_atomic() { return 1; }\n'
                     'wk_hard_kill() { printf "%s\\n" "$1" > "$HOME/killed"; }\n')
         result = self.wk('new', 'collision', '--exact-name', '--agent', 'agy', self.project, check=False)
@@ -458,13 +458,65 @@ class AgyTests(unittest.TestCase):
         record = self.record("alias-1_qa")
         # The current config no longer selects agy. Resume must use the
         # saved agent and launch cwd, along with the recorded model.
-        self.projects.write_text("")
+        self.projects.write_text(f"alias|{self.project}|claude|{self.home}/other\n")
         self.wk("suspend", "alias-1_qa")
-        self.wk("resume", "alias-1_qa")
+        resumed = self.wk("resume", "alias-1_qa")
+        self.assertIn("agy ignores projects.conf config_dir; using the recorded account", resumed.stderr)
         self.assertEqual(self.launch()["argv"][-4:], ["--model", "gemini-test", "--conversation", SID])
         self.assertEqual(self.record("alias-1_qa")[4], record[4])
         self.assertNotEqual(self.record("alias-1_qa")[3], record[3])
         self.assertFalse((self.ledger / "alias-1_qa.suspended").exists())
+
+    def test_agy_rejects_explicit_config_but_ignores_registration(self):
+        result = self.wk("new", "alias", "--config-dir", str(self.home / "other"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / "launch.json").exists())
+        self.projects.write_text(f"alias|{self.project}|agy|{self.home}/other\n")
+        result = self.wk("new", "alias")
+        self.assertIn("agy ignores projects.conf config_dir; using the default account", result.stderr)
+        self.assertEqual(self.record("alias-1")[2], "agy")
+
+    def test_restart_warns_and_uses_recorded_claude_account(self):
+        self.ledger.mkdir(parents=True)
+        (self.ledger / "alias.sid").write_text(f"{SID}\t{self.project}\t-\tclaude-launch\n")
+        project_key = re.sub(r"[^A-Za-z0-9]", "-", str(self.project))
+        transcript = self.home / ".claude/projects" / project_key
+        transcript.mkdir(parents=True)
+        (transcript / f"{SID}.jsonl").write_text('{"type":"user"}\n')
+        self.projects.write_text(f"alias|{self.project}|claude|{self.home}/other\n")
+        request = self.agy.with_name("wk-req")
+        request.unlink()
+        request.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+        request.chmod(0o700)
+        result = self.wk("restart", "alias")
+        self.assertIn("using the recorded account", result.stderr)
+        self.assertNotIn("--config-dir", result.stdout)
+
+    def test_restart_preserves_recorded_alternate_account_when_registration_changes(self):
+        self.ledger.mkdir(parents=True)
+        account = self.home / "alternate"
+        (self.ledger / "alias.sid").write_text(f"{SID}\t{self.project}\t{account}\tclaude-launch\n")
+        project_key = re.sub(r"[^A-Za-z0-9]", "-", str(self.project))
+        transcript = account / "projects" / project_key
+        transcript.mkdir(parents=True)
+        (transcript / f"{SID}.jsonl").write_text('{"type":"user"}\n')
+        self.projects.write_text(f"alias|{self.project}|claude|{self.home}/changed|unrelated\n")
+        request = self.agy.with_name("wk-req")
+        request.unlink()
+        request.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+        request.chmod(0o700)
+        restart = self.wk("restart", "alias")
+        self.assertIn("--config-dir\n" + str(account), restart.stdout)
+        self.assertIn("using the recorded account", restart.stderr)
+
+    def test_restart_launch_rechecks_registration_after_preflight(self):
+        self.ledger.mkdir(parents=True)
+        (self.ledger / "alias.sid").write_text(f"{SID}\t{self.project}\t-\tclaude-launch\n")
+        self.projects.write_text(f"alias|{self.project}|claude|{self.home}/other\n")
+        result = self.wk("new", "alias", "--exact-name", "--agent", "claude",
+                         "--resume", SID, "--lifecycle-lock-held", str(self.project), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("config_dir differs from the recorded account; using the recorded account", result.stderr)
 
     def test_restart_passes_claude_agent_despite_agy_project_default(self):
         self.ledger.mkdir(parents=True)

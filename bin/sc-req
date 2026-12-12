@@ -28,7 +28,7 @@ wk_export_admission_config
 SCREEN=$(wk_find_screen) || { echo "sc-req: screen binary not found" >&2; exit 1; }
 export WK_SCREEN="$SCREEN"
 [ -z "${WK_SPAWN_BASE:-}" ] || export WK_SPAWN_BASE
-WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/wk}"
+WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/sc}"
 PFX="wk-"
 LEGACY_PFX="rc-"
 CLA="${WK_CLAUDE_BIN:-$HOME/.local/bin/claude}"
@@ -138,13 +138,13 @@ usage: sc-req <name> [--agent claude|codex|gemini|agy] [--auto] [--suffix <yyy>]
                     未指定なら ~/.claude/settings.json の model に従う。指定は記録され
                     sc restart / sc resume でも同じモデルで戻る
   --config-dir <path>
-                    このセッションだけ ~/.claude の代わりに<path>を
-                    CLAUDE_CONFIG_DIRとして使う(別アカウント分離起動用)。
-                    恒常利用は ~/.config/wk/projects.conf の4フィールド目を推奨
+                    このセッションだけ <path> を Claude Code / Codex の
+                    設定ディレクトリとして使う(別アカウント分離起動用。gemini・agy は不可)。
+                    恒常利用は ~/.config/sc/projects.conf の4フィールド目を推奨
                     (起動時のsid stateへ記録され、sc restartにも引き継がれる)。README参照。
   --prompt-file <file>
                     ファイルの中身を一字も変えず初回指示として起動後に sc cmd で送る。
-                    名前を省略すると ~/.config/wk/hints.conf(正規表現|プロジェクト名、上から照合)
+                    名前を省略すると ~/.config/sc/hints.conf(正規表現|プロジェクト名、上から照合)
                     で起動先を決める: 1件当たり->その名前 / 当たりなし->ws /
                     複数プロジェクトに当たり->ws(候補を出力に並べる)。名前明示時は判定しない。
   [dir]             起動先ディレクトリ（既定: cwd、要信頼済み）

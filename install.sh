@@ -2,7 +2,7 @@
 # install.sh — agent-wk のインストーラ。
 #
 # デフォルト(引数無し)は非破壊的な初期化のみ行う:
-#   - ~/.config/wk/ を作成し、無いファイルだけ config/*.example からコピーする
+#   - ~/.config/sc/ を作成し、無いファイルだけ config/*.example からコピーする
 #     (既存の実データ入り設定ファイルは絶対に上書きしない)
 #     旧 ~/.config/rc/ は自動で移動・変更しない
 #   - plist を ~/.config/sc/launchagents に確認用として生成する
@@ -30,13 +30,13 @@
 #
 # 環境変数で配置先を上書き可能(テスト用):
 #   WK_INSTALL_BIN_DIR (既定: ~/.local/bin)
-#   WK_CONF_DIR         (既定: ~/.config/wk)
+#   WK_CONF_DIR         (既定: ~/.config/sc)
 #   WK_LAUNCHAGENTS_DIR (既定: ~/Library/LaunchAgents)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${WK_INSTALL_BIN_DIR:-$HOME/.local/bin}"
-CONF_DIR="${WK_CONF_DIR:-$HOME/.config/wk}"
+CONF_DIR="${WK_CONF_DIR:-$HOME/.config/sc}"
 LA_DIR="${WK_LAUNCHAGENTS_DIR:-$HOME/Library/LaunchAgents}"
 
 # 自動導出値。ユーザーには一切設定させない(bin/_lib.sh のLABEL_PREFIX導出規則と揃える:
@@ -46,7 +46,7 @@ LABEL_PREFIX="com.$(printf '%s' "$WK_USER" | tr -c 'a-zA-Z0-9\n' '-')"
 UID_VAL="$(id -u)"
 
 BIN_NAMES=(
-  sc sc-req wk wk-req sc-spawn sc-spawner.sh wk-spawn wk-spawner.sh wk-usage.py wk-docker wk-host-token-refresh
+  sc sc-req sc-mcp wk wk-req wk-mcp sc-spawn sc-spawner.sh wk-spawn wk-spawner.sh wk-usage.py wk-docker wk-host-token-refresh
   _lib.sh claude-auth-healthcheck.sh claude-auth-relogin.sh
   claude-remote-creds-sync.py claude-remote-host.sh version-watch.sh
 )
@@ -74,10 +74,6 @@ init_config() {
     if [ "$base" = sc.conf ]; then
       target="${SC_CONF_FILE:-${WK_CONF_DIR:+$WK_CONF_DIR/sc.conf}}"
       target="${target:-$HOME/.config/sc/sc.conf}"
-      if [ ! -e "$target" ] && [ -f "$CONF_DIR/wk.conf" ]; then
-        echo "skip (legacy config in use): $CONF_DIR/wk.conf"
-        continue
-      fi
       mkdir -p "$(dirname "$target")"
     fi
     if [ -e "$target" ] || [ -L "$target" ]; then
@@ -93,12 +89,11 @@ init_config() {
 }
 
 # resolve_rc_name: RC_NAME(remote-controlホストの表示名)の解決。
-# ~/.config/wk/wk.conf に RC_NAME があればそれを優先し、無ければ `hostname -s`
+# ~/.config/sc/sc.conf に RC_NAME があればそれを優先し、無ければ `hostname -s`
 # (bin/_lib.sh の実行時デフォルトと同じ優先順位)。
 resolve_rc_name() {
   local conf="${SC_CONF_FILE:-${WK_CONF_DIR:+$WK_CONF_DIR/sc.conf}}" v=""
   conf="${conf:-$HOME/.config/sc/sc.conf}"
-  [ -f "$conf" ] || conf="$CONF_DIR/wk.conf"
   if [ -f "$conf" ]; then
     v=$(grep -E '^[[:space:]]*(export[[:space:]]+)?RC_NAME=' "$conf" 2>/dev/null \
       | tail -1 | sed -E 's/^[[:space:]]*(export[[:space:]]+)?RC_NAME=//' \
@@ -166,6 +161,8 @@ generate_plists() {
     # へ自動生成すると混乱するため、通常のinit/生成対象からは除外する
     # (--render-onlyでは他テンプレートと同様にレンダリングされる)。
     case "$short" in *-system) continue ;; esac
+    # sc-mcp は任意のサーバー。利用者が --render-only で生成して手動で導入する。
+    case "$short" in sc-mcp) continue ;; esac
     label="${LABEL_PREFIX}.${short}"
     out="$LA_DIR/${label}.plist"
     candidate="$out.new"

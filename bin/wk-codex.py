@@ -239,7 +239,8 @@ def shared_lock(name, base=False):
 
 
 def project(name):
-    conf = Path(os.environ.get('WK_PROJECTS_CONF', str(Path.home() / '.config/wk/projects.conf')))
+    conf_dir = Path(os.environ.get('WK_CONF_DIR') or Path.home() / '.config/sc')
+    conf = Path(os.environ.get('WK_PROJECTS_CONF') or conf_dir / 'projects.conf')
     if conf.exists():
         for line in conf.read_text().splitlines():
             if not line.strip() or line.lstrip().startswith('#'):
@@ -249,6 +250,33 @@ def project(name):
                 return fields[1:5]
     return ['', '', '', '']
 
+
+
+def config_directory(explicit, configured, allowed, cwd):
+    config = explicit or configured
+    if not config:
+        return None
+    config = os.path.abspath(os.path.expanduser(config))
+    patterns = [p.strip() for p in allowed.split(',') if p.strip()]
+    if patterns and not any(fnmatch.fnmatchcase(part, pat) for part in Path(cwd).parts for pat in patterns):
+        raise ValueError('config_dir: working directory does not match allowed_dirs')
+    return config
+
+
+@contextlib.contextmanager
+def codex_home(config):
+    previous = os.environ.get('CODEX_HOME')
+    if config:
+        if os.environ.get('WK_CODEX_SOCKET'):
+            raise ValueError('--config-dir cannot be combined with WK_CODEX_SOCKET')
+        os.environ['CODEX_HOME'] = config
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop('CODEX_HOME', None)
+        else:
+            os.environ['CODEX_HOME'] = previous
 
 def allocate(base, names, suffix='', exact=False):
     validate_name(base)
@@ -384,9 +412,7 @@ def start(args):
     parser.add_argument('--config-dir')
     a = parser.parse_intermixed_args(args)
     validate_name(a.name)
-    configured_dir, _, config_dir, _ = project(a.name)
-    if a.config_dir or config_dir:
-        raise ValueError('Claude config_dir cannot be used for Codex; use the existing Codex login')
+    configured_dir, _, configured_config, allowed = project(a.name)
     if a.cont:
         raise ValueError('Codex requires an exact --resume ID or sc restart <name>; --continue is ambiguous')
     if a.fork and not a.resume:
@@ -394,7 +420,8 @@ def start(args):
     cwd = str(Path(a.directory or configured_dir or str(Path(os.environ.get('WK_PROJECTS_BASE', str(Path.home() / 'workspace/GitHub'))) / a.name)).expanduser().resolve())
     if not Path(cwd).is_dir():
         raise ValueError(f'directory does not exist: {cwd}')
-    with lock('allocation'), shared_lock(a.name, base=True), contextlib.ExitStack() as locks:
+    config_dir = config_directory(a.config_dir, configured_config, allowed, cwd)
+    with codex_home(config_dir), lock('allocation'), shared_lock(a.name, base=True), contextlib.ExitStack() as locks:
         existing = records()
         names = screen_names() | set(existing) | gemini_names() | unverified_names()
         sid_dir = Path.home() / '.local/share/wk-spawn/sid'
@@ -433,7 +460,8 @@ def start(args):
             tid = result['thread']['id']
             rpc.call('thread/name/set', {'threadId': tid, 'name': 'wk-' + name})
             record = {'agent': 'codex', 'name': name, 'thread_id': tid, 'cwd': cwd,
-                      'sandbox': params['sandbox'], 'stopped': False, 'wk_child': admission.child}
+                      'sandbox': params['sandbox'], 'stopped': False, 'wk_child': admission.child, 'config_dir': config_dir,
+                      'project_name': a.name}
             # Publish the exact ID returned by Codex, never infer the most recent log.
             read(rpc, record)
             save(record)
@@ -480,13 +508,14 @@ def list_status(command, args, saved):
         chosen = {n: r for n, r in saved.items() if
                   (n in a.names if a.names else not r['stopped']) and (not a.match or fnmatch.fnmatchcase(n, a.match))}
     rows = []
-    try:
-        with RPC() as rpc:
-            rows = [status_record(rpc, r) for r in chosen.values()]
-    except Exception as error:
-        rows = [{'name': n, 'agent': 'codex', 'state': 'unknown', 'confidence': 'low',
-                 'attention_required': True, 'work_active': None,
-                 'command_gate': {'decision': 'refuse'}, 'reason_codes': [str(error)]} for n in chosen]
+    for n, record in chosen.items():
+        try:
+            with codex_home(record.get('config_dir')), RPC() as rpc:
+                rows.append(status_record(rpc, record))
+        except Exception as error:
+            rows.append({'name': n, 'agent': 'codex', 'state': 'unknown', 'confidence': 'low',
+                         'attention_required': True, 'work_active': None,
+                         'command_gate': {'decision': 'refuse'}, 'reason_codes': [str(error)]})
     if command == 'ls':
         for row in rows:
             print(f"wk-{row['name']}\t(codex: {row['state']})")
@@ -598,6 +627,16 @@ def operate(command, args, record):
         elif command == 'restart':
             if len(args) != 1:
                 raise ValueError('usage: sc restart <codex-name> (registered cwd is retained)')
+            project_names = {name, record.get('project_name', name)}
+            if 'project_name' not in record:
+                base = re.fullmatch(r'(.+)-[0-9]+(?:_.+)?', name)
+                if base:
+                    project_names.add(base.group(1))
+            for project_name in project_names:
+                configured = project(project_name)[2]
+                if configured and os.path.abspath(os.path.expanduser(configured)) != record.get('config_dir'):
+                    print(f'WARNING {name}: projects.conf config_dir differs from the recorded account; using the recorded account', file=sys.stderr)
+                    break
             if active_turn(thread):
                 raise ValueError('Codex is working; wait or sc kill before restarting')
             with Admission(name, 'codex', restart=True) as admission:
@@ -726,10 +765,12 @@ def main(args):
             raise ValueError('usage: sc killall [--hard]')
         for record in saved.values():
             if not record['stopped']:
-                operate('kill', [record['name'], *args], record)
+                with codex_home(record.get('config_dir')):
+                    operate('kill', [record['name'], *args], record)
         return shell(['killall', *args], capture=False).returncode
     if args and args[0] in saved:
-        return operate(command, args, saved[args[0]])
+        with codex_home(saved[args[0]].get('config_dir')):
+            return operate(command, args, saved[args[0]])
     return PASS
 
 

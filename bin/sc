@@ -31,12 +31,13 @@
 #                         AND 現在生存していない。名前/sid/dir/dirの存在/最終phase/最終活動時刻を表示。
 #                         wk newは起動前に旧state.jsonをstate.prev.jsonへ退避する(starting上書き対策)。
 #                         --resume/--continue起動はOK前に生存を再確認し、消えていればFAIL。
-#   sc rc-archive [--apply] [name...]
+#   sc rc-archive [--apply|--check-remote] [name...]
 #                         SessionEnd を出さずに終わった Remote Control セッションを claude.ai 側でアーカイブ。
-#                         --apply 無しは dry-run。name 無しは status 全件(直近120秒以内の更新は触らない)。
+#                         無印はローカル候補の表示。--check-remote は API で状態を確認、--apply はアーカイブ。
+#                         name 無しは status 全件(直近120秒以内の更新は触らない)。
 #                         screen/claude が生存・connected のものは絶対に触らない。期限切れトークンは refresh せずスキップ。
-#                         sc kill / sc archive が screen を落とした後と sc archive --apply の最後に自動実行。
-#                         WK_RC_ARCHIVE=0 で無効化。
+#                         WK_RC_ARCHIVE=1 のときだけ本人のトークンで Anthropic の API を直接呼ぶ。
+#                         有効時は sc kill / sc archive --apply と定期掃除でも自動実行。
 #   sc launch-log <name> [--all]
 #                         sc new の起動診断フォルダ(~/.local/share/wk-spawn/launch/<name>/)の要点を
 #                         読み取り専用で表示(既定は最新1件、--allで全件)。起動コマンド(環境変数は名前のみ)、
@@ -54,6 +55,8 @@
 #                         取り違えない再起動: `sc new`が起動直後に記録した sid state
 #                         (~/.local/share/wk-spawn/sid/<name>.sid) を読み→kill→--resume(fork無し)。
 #                         state 未記録/失効時は推測せず、明示 --resume を要求する。
+#   sc rename <old> <new> 台帳上の名前(screen 名・sid・status・launch・asid)を移し、会話名も /rename する。
+#                         動いているプロセスの環境変数は古い名前のままなので、起動し直すまで sc status に出ない
 #   sc cmd <name> <slash-or-text> [--wait N] [--force] [--no-queue]
 #                         指定セッションへ /context・/compact 等を注入し結果を読み戻す(--wait 0=撃ちっぱなし)
 #                         AskUserQuestion型の選択ダイアログ表示中は使えない(→ sc select)
@@ -120,28 +123,31 @@ esac
 # shellcheck source=bin/wk-common.sh
 . "$WK_SCRIPT_DIR/wk-common.sh"
 
-# ~/.config/wk/wk.conf があれば先に読み込む(WK_PROJECTS_BASE / WK_CLAUDE_BIN / WK_SCREEN 等の
+# ~/.config/sc/sc.conf があれば先に読み込む(WK_PROJECTS_BASE / WK_CLAUDE_BIN / WK_SCREEN 等の
 # 既定値を上書きできる)。無ければ以降すべて組み込みデフォルトで動く。
 wk_load_hub_config
 case "${1:-}" in new|run) wk_sandbox_preflight || exit 1 ;; esac
 [ -z "${WK_SPAWN_BASE:-}" ] || export WK_SPAWN_BASE
-WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/wk}"
+WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/sc}"
 
 PFX="wk-"
 LEGACY_PFX="rc-"
 CLA="${WK_CLAUDE_BIN:-$HOME/.local/bin/claude}"
+# brew 更新後も、許可（アクセシビリティ等）の対象パスを変えないため、固定パスのコピーを最新にする。
+# 失敗しても起動は止めない。
+"$WK_SCRIPT_DIR/claude-stable-sync.sh" >/dev/null 2>&1 || true
 # screen バイナリを明示ピン留め: brew(5.x, UTF-8 hardcopy 可) を優先、無ければ system(4.x)。
 # WK_SCREEN で上書き可。古い system screen は UTF-8 TUI の hardcopy が文字化けするため新版を使う。
 SCREEN=$(wk_find_screen) || { echo "sc: screen binary not found" >&2; exit 1; }
 # claude session から起動された場合に sdk-cli 等を継承しないよう harness 由来 env を除去
-CLEAN="env -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ID \
+CLEAN="env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ID \
 -u CLAUDE_CODE_SESSION_ACCESS_TOKEN -u CLAUDE_CODE_ENVIRONMENT_KIND -u CLAUDE_CODE_USE_CCR_V2 \
 -u CLAUDE_CODE_POST_FOR_SESSION_INGRESS_V2 -u CLAUDE_CODE_WORKER_EPOCH -u CLAUDE_CODE_EXECPATH \
 -u CLAUDE_CODE_TMPDIR -u WK_SCRATCH -u WK_PARENT_SESSION_ID -u WK_SPAWN_REQUEST_ID -u WK_SPAWN_CONTEXT_FILE -u WK_RESTART_NAME"
 
 sess() { echo "${PFX}$1"; } # 新規作成用。既存セッションの解決には wk_resolve_session を使う。
 
-# プロジェクト対応表は ~/.config/wk/projects.conf (無ければ $WK_PROJECTS_CONF) から読む。
+# プロジェクト対応表は ~/.config/sc/projects.conf (無ければ $WK_PROJECTS_CONF) から読む。
 # 書式・例は projects.conf.example / README.md 参照。実データはこのリポジトリにはコミットしない。
 WK_PROJECTS_CONF="${WK_PROJECTS_CONF:-$WK_CONF_DIR/projects.conf}"
 # 対応表に無い名前は $GH/<name> をそのまま試す既定の探索先(既定: ~/workspace/GitHub)。
@@ -183,6 +189,17 @@ lookup_project_allowed_dirs() { # $1=name -> projects.confの5番目のフィー
       fi
     done
   done < "$WK_PROJECTS_CONF"
+}
+
+lookup_restart_project_config_dir() { # exact name, then possible numbered base
+  local n="$1" config base
+  config=$(lookup_project_config_dir "$n")
+  if [ -z "$config" ] && [[ "$n" =~ ^(.+)-[0-9]+(_.+)?$ ]]; then
+    base="${BASH_REMATCH[1]}"
+    config=$(lookup_project_config_dir "$base")
+  fi
+  [ -z "$config" ] || printf '%s\n' "$config"
+  return 0
 }
 
 lookup_session_config_dir() { # $1=稼働中logical name -> 起動時のCLAUDE_CONFIG_DIR(optional)
@@ -596,13 +613,13 @@ wk_dismiss_feedback_drafts() { # $1=exact screen id -> 処理した回数を出�
 # kill/archive で screen を落とした後に、SessionEnd を出さずに終わった Remote Control の
 # アプリ側セッションをアーカイブする(実体は wk-rc-archive.py。失敗しても呼び出し元の終了コードは変えない)。
 wk_rc_archive_after() { # $1=logical name
-  [ "${WK_RC_ARCHIVE:-1}" = "0" ] && return 0
+  [ "${WK_RC_ARCHIVE:-}" = "1" ] || return 0
   [ -n "${1:-}" ] || return 0
   "$(wk_python3)" "$WK_SCRIPT_DIR/wk-rc-archive.py" run --apply --wait 10 --deadline 25 "$1" </dev/null >&2 || true
   return 0
 }
 wk_rc_archive_sweep() { # 全件掃除(sc archive --apply の最後)。失敗しても 0
-  [ "${WK_RC_ARCHIVE:-1}" = "0" ] && return 0
+  [ "${WK_RC_ARCHIVE:-}" = "1" ] || return 0
   "$(wk_python3)" "$WK_SCRIPT_DIR/wk-rc-archive.py" run --apply </dev/null || true
   return 0
 }
@@ -1230,7 +1247,7 @@ wk_export_admission_config
 # Codex uses its native daemon; the other agents continue to the next route.
 if [ "${1:-}" != admission-reclaim ] && [ "${WK_SKIP_CODEX:-0}" != "1" ]; then
   export WK_PROJECTS_CONF WK_CONF_DIR WK_SCREEN="$SCREEN"
-  # 一時領域の根を wk.conf で変えた場合も wk-codex.py へ伝える。
+  # 一時領域の根を sc.conf で変えた場合も wk-codex.py へ伝える。
   export WK_CLAUDE_TMP_ROOT="$(wk_claude_tmp_root)"
   [ -z "${WK_SCRATCH_RETENTION_DAYS:-}" ] || export WK_SCRATCH_RETENTION_DAYS
   [ -z "${WK_CODEX_BIN:-}" ] || export WK_CODEX_BIN
@@ -1573,13 +1590,32 @@ case "$cmd" in
     # --config-dir未指定ならprojects.confの4フィールド目(config_dir)を見る。自動採番は
     # 呼び出し元がbase名を明示した操作なので、そのbaseに登録した別アカウント設定・
     # allowed_dirsを継承する。手動の連番バリアントには従来通りフォールバックしない。
-    if [ "$agent" != agy ] && [ -z "$config_dir" ]; then
-      config_dir=$(lookup_project_config_dir "$config_lookup_name")
+    project_config_dir=$(lookup_project_config_dir "$config_lookup_name")
+    restart_config_mismatch=""
+    if [ -n "$lifecycle_lock_held" ] && [ "$agent" = claude ]; then
+      project_config_dir=$(lookup_restart_project_config_dir "$name")
+      if ! restart_recorded_config=$(lookup_session_config_dir "$name"); then
+        echo "REFUSED $name: recorded config root is unknown" >&2; exit 1
+      fi
+      if [ -n "$project_config_dir" ] && [ "$project_config_dir" != "$restart_recorded_config" ]; then
+        echo "WARNING $name: projects.conf config_dir differs from the recorded account; using the recorded account" >&2
+        restart_config_mismatch=1
+      fi
+      config_dir="$restart_recorded_config"
+    elif [ -z "$config_dir" ]; then
+      if [ -n "$lifecycle_lock_held" ] && [ "$agent" = agy ]; then
+        project_config_dir=$(lookup_restart_project_config_dir "$name")
+      fi
+      config_dir="$project_config_dir"
+    fi
+    if [ "$agent" = agy ] && [ -n "$config_dir" ]; then
+      echo "WARNING $name: agy ignores projects.conf config_dir; using the default account" >&2
+      config_dir=""
     fi
     # config_dir(別アカウント)にはprojects.conf側で許可ディレクトリを縛れる(5番目の
     # フィールド、カンマ区切りglob)。うっかり無関係なディレクトリでそのアカウントを
     # 起動してしまう事故を防ぐための保険。未設定なら従来通り無制限(後方互換)。
-    if [ -n "$config_dir" ]; then
+    if [ -n "$config_dir" ] && [ -z "$restart_config_mismatch" ]; then
       allowed_dirs=$(lookup_project_allowed_dirs "$config_lookup_name")
       if [ -n "$allowed_dirs" ] && ! wk_dir_matches_allowed "$dir" "$allowed_dirs"; then
         printf 'FAIL %s %s config_dirの許可dirに一致しません\n' "$name" "$dir" >&2
@@ -2313,6 +2349,9 @@ case "$cmd" in
     if wk_is_agy "$name"; then
       restart_agent=agy
       config_dir=""
+      if [ -n "$(lookup_restart_project_config_dir "$name")" ]; then
+        echo "WARNING $name: agy ignores projects.conf config_dir; using the recorded account" >&2
+      fi
       sid=$(wk_agy_resolve_sid "$name" 1) || {
         echo "REFUSED $name: agy has no verified saved conversation to resume" >&2
         exit 1
@@ -2325,6 +2364,10 @@ case "$cmd" in
       if ! config_dir=$(lookup_session_config_dir "$name"); then
         echo "起動時のconfig rootをsid stateから一意に特定できません。手動 --resume を使用してください" >&2
         exit 1
+      fi
+      restart_project_config=$(lookup_restart_project_config_dir "$name")
+      if [ -n "$restart_project_config" ] && [ "$restart_project_config" != "$config_dir" ]; then
+        echo "WARNING $name: projects.conf config_dir differs from the recorded account; using the recorded account" >&2
       fi
       pdir="${config_dir:-$HOME/.claude}/projects/$enc"
       # 一次情報源: `sc new`/前回`restart`が「立てた直後」に記録した sid state。
@@ -2564,6 +2607,139 @@ for mt, sid, title, first, wt, generation in rows:
 if hidden:
     print(f"  ...稼働中のため除外: {hidden}件 (sc ls で確認 / --all で表示)")
 PY
+    ;;
+  rename)
+    # sc rename <old> <new>
+    #   wk の台帳上の名前を <old> から <new> へ移し、Claude の会話名も /rename で <new> にする。
+    #   移すもの: screen 名(wk-<old>→wk-<new>)、sid/<old>.sid(.suspended)、status/<old>/、
+    #   launch/<old>/、asid/<PID>.wk-<old>.asid、codex|gemini/<old>.json、admission の tree.json のキー。
+    #   動いているプロセスの環境変数(WK_SESSION_NAME / WK_STATE_FILE / STY)は起動時のまま残るため、
+    #   次に起動し直す(sc restart <new> 等)まで sc status にこのセッションの状態は出ない。
+    old=${1:-}; new=${2:-}
+    if [ -z "$old" ] || [ -z "$new" ] || [ "$old" = "$new" ]; then
+      echo "usage: sc rename <old> <new>"; exit 1
+    fi
+    case "$new" in *[!A-Za-z0-9._-]*) echo "sc rename: <new> は英数字と . _ - だけにしてください" >&2; exit 1 ;; esac
+    # Admission checks must see the same name in screen and tree.json.
+    PFX="$PFX" LEGACY_PFX="$LEGACY_PFX" SID_DIR="${SID_DIR:-}" WK_STATE_DIR="${WK_STATE_DIR:-}" \
+      wk_admission rename --name="$old" --new-name="$new" <<'BASH' || exit $?
+    set -uo pipefail
+    . "$1"  # wk-common.sh
+    old=$2; new=$3; staged_tree=$4; tree_path=$5
+    SCREEN=$WK_SCREEN
+    base="$HOME/.local/share/wk-spawn"
+    sid_dir="${SID_DIR:-$base/sid}"
+    st_dir="${WK_STATE_DIR:-$base/status}"
+    cx_dir="${WK_CODEX_STATE_DIR:-$base/codex}"
+    gm_dir="${WK_GEMINI_STATE_DIR:-$base/gemini}"
+    S=$(wk_resolve_session "$old") || S=""
+    [ -z "$S" ] && { echo "no running session: ${PFX}${old}  (sc ls で確認)" >&2; exit 1; }
+    if wk_resolve_session "$new" >/dev/null 2>&1; then echo "REFUSED: ${PFX}${new} は既に動いています" >&2; exit 2; fi
+    pid=${S%%.*}
+    rename_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+    for f in "$sid_dir/$new.sid" "$sid_dir/$new.suspended" "$st_dir/$new" "$base/launch/$new" "$base/asid/$pid.${PFX}$new.asid" "$cx_dir/$new.json" "$gm_dir/$new.json"; do
+      rename_exists "$f" && { echo "REFUSED: 移し先が既にあります: $f" >&2; exit 2; }
+    done
+    rename_exists "$sid_dir/.locks/$old.lock" && { echo "REFUSED: $sid_dir/.locks/$old.lock があります(操作中の可能性)" >&2; exit 2; }
+
+    # 移動済みの組だけを記録する。Bash 3.2 + set -u でも空配列を展開しない。
+    moved_from=(); moved_to=(); moved_count=0; rename_uncertain=0
+    rename_restore() {
+      rename_exists "$1" && ! rename_exists "$2" || return 1
+      mv -n "$1" "$2" || :
+      rename_exists "$2" && ! rename_exists "$1"
+    }
+    mvone() {
+      local rc=0
+      rename_exists "$1" || return 0
+      if ! rename_exists "$2"; then
+        mv -n "$1" "$2" || rc=$?
+        if rename_exists "$2" && ! rename_exists "$1"; then
+          # mv が非0でも移動が完了していれば復元対象に含める。
+          moved_from[$moved_count]="$1"
+          moved_to[$moved_count]="$2"
+          moved_count=$((moved_count+1))
+          [ "$rc" -ne 0 ] || return 0
+        elif rename_exists "$2" || ! rename_exists "$1"; then
+          # 移動先と元が両方ある/両方ない場合は所有を推測して動かさない。
+          rename_uncertain=1
+          printf 'sc rename: 移動後の状態を確定できません: %s -> %s\n' "$1" "$2" >&2
+        fi
+      fi
+      printf 'sc rename: 移せませんでした: %s -> %s\n' "$1" "$2" >&2
+      return 1
+    }
+    rename_rollback() {
+      local i failed=$rename_uncertain
+      for ((i=moved_count-1; i>=0; i--)); do
+        # hook 等が旧名を再作成していたら上書きしない。他の組の復元は続ける。
+        if ! rename_restore "${moved_to[$i]}" "${moved_from[$i]}"; then
+          printf 'sc rename: rollback failed: %s -> %s\n' "${moved_to[$i]}" "${moved_from[$i]}" >&2
+          failed=1
+        fi
+      done
+      if [ "$failed" -ne 0 ]; then
+        echo 'sc rename: 台帳のロールバックが不完全です。上記のパスを確認してください' >&2
+        return 1
+      fi
+      echo 'sc rename: 台帳をロールバックしました' >&2
+    }
+    mvone "$sid_dir/$old.sid" "$sid_dir/$new.sid" \
+      && mvone "$sid_dir/$old.suspended" "$sid_dir/$new.suspended" \
+      && mvone "$st_dir/$old" "$st_dir/$new" \
+      && mvone "$base/launch/$old" "$base/launch/$new" \
+      && mvone "$base/asid/$pid.${PFX}$old.asid" "$base/asid/$pid.${PFX}$new.asid" \
+      && mvone "$cx_dir/$old.json" "$cx_dir/$new.json" \
+      && mvone "$gm_dir/$old.json" "$gm_dir/$new.json" || { rename_rollback; exit 1; }
+
+    # -X はコマンド送信。screen -ls への反映を短時間だけ待つ。
+    rename_wait_screen() {
+      local logical="$1" expected="$2" attempt=0
+      while :; do
+        [ "$(wk_resolve_session "$logical")" = "$expected" ] && return 0
+        [ "$attempt" -lt 10 ] || return 1
+        sleep 0.1
+        attempt=$((attempt+1))
+      done
+    }
+    rename_restore_screen() {
+      "$SCREEN" -S "$pid.${PFX}$new" -X sessionname "${S#*.}" || :
+      if ! rename_wait_screen "$old" "$S"; then
+        echo 'sc rename: screen 名を復元できませんでした。台帳は新名のままです' >&2
+        return 1
+      fi
+    }
+    rename_commit_tree() {
+      [ -z "$staged_tree" ] || /bin/mv -f "$staged_tree" "$tree_path"
+    }
+    screen_rc=0; screen_changed=0
+    "$SCREEN" -S "$S" -X sessionname "${PFX}$new" || screen_rc=$?
+    rename_wait_screen "$new" "$pid.${PFX}$new" && screen_changed=1
+    if [ "$screen_rc" -ne 0 ] || [ "$screen_changed" -ne 1 ]; then
+      echo 'sc rename: screen 名の変更に失敗しました' >&2
+      # 終了コードが非0でも名前だけ変わっている場合は先に screen を戻す。
+      if [ "$screen_changed" -eq 1 ]; then
+        if ! rename_restore_screen; then
+          rename_commit_tree || echo 'sc rename: admission 台帳を新名へ移せませんでした' >&2
+          exit 1
+        fi
+      elif [ "$(wk_resolve_session "$old")" != "$S" ]; then
+        echo 'sc rename: 旧 screen 名の存在を確認できません。台帳のみ復元します' >&2
+      fi
+      rename_rollback
+      exit 1
+    fi
+    if ! rename_commit_tree; then
+      echo 'sc rename: admission 台帳を新名へ移せませんでした' >&2
+      if rename_restore_screen; then rename_rollback; fi
+      exit 1
+    fi
+    for ((i=0; i<moved_count; i++)); do
+      printf '%s -> %s\n' "${moved_from[$i]}" "${moved_to[$i]}"
+    done
+    echo "screen: $S -> $pid.${PFX}$new"
+BASH
+    "$0" cmd "$new" "/rename $new" --wait 0 || echo "sc rename: /rename が会話に届いたかは確認できませんでした(台帳と screen 名は変更済み。相手が応答中なら応答後に実行される)" >&2
     ;;
   cmd|send)
     # sc cmd <name> <slash-or-text...> [--wait N] [--force] [--no-queue]

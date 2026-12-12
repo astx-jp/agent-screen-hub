@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.sc-mcp</string>
+
+    <!-- Agent Screen Hub の MCP サーバー(Streamable HTTP)。127.0.0.1 で待ち受け、Bearer トークン必須。
+         先に `sc-mcp init-token` でトークンファイルを作ってから登録する。 -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__WK_BIN_DIR__/sc-mcp</string>
+        <string>serve</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>WorkingDirectory</key>
+    <string>__WK_WORKDIR__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__WK_HOME__</string>
+        <key>PATH</key>
+        <string>__WK_BIN_DIR__:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>TERM</key>
+        <string>xterm-256color</string>
+        <!-- カスタムのトークンファイルを使う場合は、その絶対パスを指定する。 -->
+        <key>WK_MCP_TOKEN_FILE</key>
+        <string></string>
+        <!-- HTTPS で転送する場合に受け付けるホスト名をカンマ区切りで指定する。 -->
+        <key>WK_MCP_ALLOWED_HOSTS</key>
+        <string></string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__WK_HOME__/.local/state/wk-mcp/daemon.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__WK_HOME__/.local/state/wk-mcp/daemon.err.log</string>
+</dict>
+</plist>

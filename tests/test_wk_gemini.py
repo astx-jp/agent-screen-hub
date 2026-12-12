@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,6 +146,38 @@ class GeminiTests(unittest.TestCase):
         self.assertFalse(record['stopped'])
         self.assertEqual(self.launched, [('gex-1', record['session_id'], False, 'default')])
         self.assertIn(f"OK gex-1 {self.cwd.resolve()} agent=gemini session={record['session_id']}", out)
+
+    def test_explicit_config_rejected_and_project_config_warns(self):
+        for command in ('new', 'req'):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(ValueError, 'not supported for Gemini'):
+                    self.run_main(command, 'gex', '--config-dir', str(self.base / 'other'))
+                self.conf.write_text(f'gex|{self.cwd}|gemini|{self.base}/other\n')
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(self.run_main(command, 'gex')[0], 0)
+                self.assertIn('using the default account', err.getvalue())
+
+    def test_restart_warns_for_project_registration(self):
+        self.create()
+        self.run_main('kill', 'gex-1')
+        self.conf.write_text(f'gex|{self.cwd}|gemini|{self.base}/other\n')
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_main('restart', 'gex-1')[0], 0)
+        self.assertIn('using the recorded account', err.getvalue())
+        self.assertEqual(len(self.launched), 2)
+        self.assertFalse(wk.records()['gex-1']['stopped'])
+
+    def test_legacy_record_checks_possible_base_registration(self):
+        self.create()
+        self.run_main('kill', 'gex-1')
+        record = wk.records()['gex-1']
+        record.pop('project_name')
+        wk.save(record)
+        self.conf.write_text(f'gex|{self.cwd}|gemini|{self.base}/other\n')
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_main('restart', 'gex-1')[0], 0)
+        self.assertIn('using the recorded account', err.getvalue())
+        self.assertEqual(len(self.launched), 2)
 
     def test_auto_maps_to_yolo_and_suffix_numbering(self):
         self.run_main('new', 'gex', '--suffix', 'cc', '--auto')
@@ -323,6 +355,15 @@ class QuitWindowTests(unittest.TestCase):
         time.sleep(.3)
         root.wait(timeout=5)
         self.assertEqual([p for p in pids if wk.pid_alive(p) and subprocess.run(['ps', '-o', 'stat=', '-p', str(p)], capture_output=True, text=True).stdout.strip()[:1] != 'Z'], [])
+
+    def test_window_pids_survives_non_utf8_process_arguments(self):
+        # ps に UTF-8 でない引数のプロセスが 1 つでもあると、厳密なデコードで Gemini の終了が失敗していた。
+        proc = subprocess.Popen(['sleep', '30', b'\xff\xfe'])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        time.sleep(.2)
+        with patch.object(wk, 'screen_bin', return_value='/usr/bin/true'):
+            self.assertEqual(wk.window_pids('no-such-window'), [])
 
 
 if __name__ == '__main__': unittest.main()

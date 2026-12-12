@@ -61,9 +61,9 @@ class NameCompatibilityTests(unittest.TestCase):
         generations.mkdir()
         binding = generations / "old-binding.sid"
         binding.write_text("\t".join(fields + ["recover"]) + "\n")
-        conf = self.home / ".config/wk"
+        conf = self.home / ".config/sc"
         conf.mkdir(parents=True)
-        (conf / "wk.conf").write_text('''
+        (conf / "sc.conf").write_text('''
 wk_session_lifecycle_state() { printf 'absent\\n'; }
 wk_wait_for_launch() { WK_LAUNCH_PID=4343; return 0; }
 wk_check_known_dialog() { return 1; }

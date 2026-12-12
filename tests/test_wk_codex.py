@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -274,6 +274,42 @@ class CodexTests(unittest.TestCase):
         self.assertIn(('remoteControl/enable', None), FakeRPC.calls)
         self.assertFalse(any(m in {'thread/start', 'turn/start'} for m, p in FakeRPC.calls))
 
+    def test_config_dir_selects_daemon_and_survives_operations(self):
+        config = str((self.base / 'other account').resolve())
+        seen = []
+        class InspectRPC(FakeRPC):
+            def __init__(self, **kwargs):
+                seen.append(os.environ.get('CODEX_HOME'))
+        with patch.object(wk, 'RPC', InspectRPC):
+            self.run_main('new', 'ex', '--config-dir', config)
+            self.run_main('status', '--json', 'ex-1')
+            self.run_main('sessions', 'ex-1')
+        self.assertEqual(seen, [config, config, config])
+        self.assertEqual(wk.records()['ex-1']['config_dir'], config)
+        self.assertEqual(os.environ['CODEX_HOME'], str(self.base / '.codex'))
+
+    def test_restart_warns_and_retains_recorded_account(self):
+        recorded = str(self.base / 'original')
+        self.run_main('new', 'ex', '--config-dir', recorded)
+        self.conf.write_text(f'ex|{self.cwd}|codex|{self.base}/changed\n')
+        seen = []
+        class InspectRPC(FakeRPC):
+            def __init__(self, **kwargs):
+                seen.append(os.environ.get('CODEX_HOME'))
+        with patch.object(wk, 'RPC', InspectRPC), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.run_main('restart', 'ex-1')[0], 0)
+        self.assertIn('using the recorded account', err.getvalue())
+        self.assertEqual(seen, [recorded])
+        self.assertEqual(wk.records()['ex-1']['config_dir'], recorded)
+
+    def test_project_config_and_allowed_dirs(self):
+        config = str((self.base / 'other').resolve())
+        self.conf.write_text(f'ex|{self.cwd}|codex|{config}|project*\n')
+        self.run_main('new', 'ex')
+        self.assertEqual(wk.records()['ex-1']['config_dir'], config)
+        with self.assertRaisesRegex(ValueError, 'allowed_dirs'):
+            self.run_main('new', 'ex', str(self.base))
+
     def test_explicit_codex_overrides_claude(self):
         self.run_main('req', 'claude-example', '--agent', 'codex', '--auto')
         self.assertEqual(wk.records()['claude-example-1']['sandbox'], 'danger-full-access')
@@ -291,7 +327,7 @@ class CodexTests(unittest.TestCase):
 
     def test_invalid_inputs_never_start_thread(self):
         for args in [('new', '../escape', '--agent', 'codex'), ('new', 'ex', '--continue'),
-                     ('new', 'ex', '--fork'), ('new', 'ex', '--config-dir', '/tmp/other'),
+                     ('new', 'ex', '--fork'),
                      ('new', 'ex', '--agent', 'typo')]:
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.run_main(*args)

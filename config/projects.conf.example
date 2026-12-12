@@ -1,4 +1,4 @@
-# ~/.config/wk/projects.conf — wk のプロジェクト名→ディレクトリ対応表。
+# ~/.config/sc/projects.conf — wk のプロジェクト名→ディレクトリ対応表。
 #
 # 書式: 1行1エントリ、`|` 区切り5フィールド(agent/config_dir/allowed_dirsは省略可)。
 #   names|dir|agent|config_dir|allowed_dirs
@@ -30,7 +30,7 @@
 # ディレクトリとして直接試す(存在すればそれを使う)フォールバックがある。
 #
 # 実データ(本物のプロジェクト名・パス)はこのリポジトリにコミットしない。
-# このファイルを ~/.config/wk/projects.conf にコピーして書き換えること
+# このファイルを ~/.config/sc/projects.conf にコピーして書き換えること
 # (install.sh が未生成時に自動でコピーする)。
 
 # --- 例 ---------------------------------------------------------------

@@ -9,7 +9,7 @@ ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/bin/wk-common.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/wk-kill-fb.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT INT TERM
-mkdir -p "$TMP/home/.config/wk" "$TMP/bin"
+mkdir -p "$TMP/home/.config/sc" "$TMP/bin"
 printf '#!/bin/bash\nexit 0\n' > "$TMP/bin/sleep"; chmod +x "$TMP/bin/sleep"
 
 FAKE="$TMP/fake-screen"
@@ -72,9 +72,11 @@ grep -qxE '1|2' "$FB_DIR/keys" && fail "keep mode sent 1 or 2"
 # 3) No panel: nothing extra is sent or printed.
 run 0
 grep -q 'feedback' "$TMP/out" && fail "printed feedback line without a panel"
+grep -q '^SKIP ' "$TMP/err" && fail "kill invoked the RC archiver without opt-in"
 [ "$(grep -cvF "\$'\\r'" "$FB_DIR/keys" || true)" = 0 ] || fail "extra keys sent without panel"
 
 # 4) Upper bound: stops after MAXN handlings even if the panel never clears.
-WK_FEEDBACK_KEEP=1 MAXN=2 run 9
+WK_RC_ARCHIVE=1 WK_FEEDBACK_KEEP=1 MAXN=2 run 9
 grep -q 'feedback下書きダイアログを 2 回処理' "$TMP/out" || { cat "$TMP/out" >&2; fail "bound not enforced"; }
+grep -q '^SKIP demo ' "$TMP/err" || fail "kill did not invoke the RC archiver after opt-in"
 echo "PASS: test_wk_kill_feedback"

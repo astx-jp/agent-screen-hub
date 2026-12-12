@@ -32,6 +32,37 @@ class AdmissionTests(unittest.TestCase):
     def fields(self, out):
         return dict(line.split('=', 1) for line in out.splitlines())
 
+    def test_rename_preserves_active_limit_for_same_root(self):
+        self.screen.write_text('''#!/bin/bash
+case "$1" in
+  -ls) cat "$HOME/screens" ;;
+  -S) printf '%s.%s (Detached)\n' "${2%%.*}" "$5" > "$HOME/screens" ;;
+esac
+''')
+        admission_base = self.home / 'admission'
+        self.env.update(SC_MAX_ACTIVE='1', SC_MAX_ACTIVE_GLOBAL='0', SC_MAX_DEPTH='0',
+                        SC_CONF_FILE=str(self.home / 'sc.conf'), WK_SKIP_CODEX='1', WK_SKIP_GEMINI='1',
+                        WK_SCRATCH_CLEANUP='0', WK_SPAWN_BASE=str(admission_base), WK_TMP_DIR=str(self.home / 'scratch'))
+        tree = admission_base / 'tree.json'
+        first = self.reserve('child')
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        (self.home / 'screens').write_text(f'{os.getpid()}.wk-child (Detached)\n')
+        token = self.fields(first.stdout)['WK_ADMISSION_TOKEN']
+        committed = self.run_admission('commit', '--token', token)
+        self.assertEqual(committed.returncode, 0, committed.stdout + committed.stderr)
+        record = json.loads(tree.read_text())['child']
+        self.assertEqual(record['screen_pid'], os.getpid())
+        self.assertEqual(self.reserve('sibling').returncode, 3)
+
+        renamed = subprocess.run(['bash', str(ROOT / 'bin/sc'), 'rename', 'child', 'child.renamed'],
+                                 env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(renamed.returncode, 0, renamed.stdout + renamed.stderr)
+        self.assertIn(f'{os.getpid()}.wk-child.renamed ', (self.home / 'screens').read_text())
+        sibling = self.reserve('sibling')
+        self.assertEqual(sibling.returncode, 3, sibling.stdout + sibling.stderr)
+        self.assertIn('active 1/1 root=root', sibling.stdout)
+        self.assertEqual(json.loads(tree.read_text()), {'child.renamed': record})
+
     def test_review_gemini_restart_does_not_reuse_uncertain_screen_slot(self):
         self.base.mkdir(parents=True)
         row = dict(parent='parent', root='root', depth=2, agent='gemini')

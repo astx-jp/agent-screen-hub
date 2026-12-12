@@ -26,7 +26,7 @@ WK_SCRIPT_DIR="$(cd -P "$(dirname "$WK_SCRIPT_PATH")" && pwd)"
 . "$WK_SCRIPT_DIR/wk-common.sh"
 
 wk_load_hub_config
-WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/wk}"
+WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/sc}"
 PFX="wk-"
 LEGACY_PFX="rc-"
 SCREEN=$(wk_find_screen) || { echo "sc-spawn: screen binary not found" >&2; exit 1; }

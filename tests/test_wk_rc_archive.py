@@ -141,6 +141,7 @@ class RcArchiveTest(unittest.TestCase):
             WK_SID_DIR=str(self.sid),
             WK_SCREEN=str(self.screen),
             WK_CLAUDE_BIN=self.claude_bin,
+            WK_RC_ARCHIVE="1",
             WK_RC_API_BASE=self.api.base,
             WK_RC_TOKEN=TOKEN,
         )
@@ -722,18 +723,60 @@ class RcArchiveTest(unittest.TestCase):
                                env=self.env(), stdin=subprocess.DEVNULL, timeout=60)
             self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
 
-    def test_stale_sweep_plist_parses(self):
+    def test_stale_sweep_opts_in_and_preserves_stale_exit_code(self):
         tmpl = SCRIPT.parent.parent / "launchagents" / "com.example.sc-stale-sweep.plist.template"
         data = plistlib.loads(tmpl.read_bytes())
-        cmd = data["ProgramArguments"][2]
-        self.assertIn("sc stale --probe --apply; rc=$?;", cmd)
-        self.assertIn("sc rc-archive --apply; exit $rc", cmd)
+        sc = self.root / "sc"
+        sc.write_text('#!/bin/sh\necho "$*"\nif [ "$1" = stale ]; then exit 17; fi\n')
+        sc.chmod(0o755)
+        cmd = data["ProgramArguments"][2].replace("__LOCAL_BIN__", str(self.root))
+        for value in (None, "", "0", "true", "1"):
+            with self.subTest(value=value):
+                env = self.env()
+                env.pop("WK_RC_ARCHIVE")
+                if value is not None:
+                    env["WK_RC_ARCHIVE"] = value
+                env.update(data["EnvironmentVariables"])
+                r = subprocess.run(["/bin/bash", "-c", cmd], env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 17, r.stderr)
+                expected = ["stale --probe --apply"]
+                if value == "1":
+                    expected.append("rc-archive --apply")
+                self.assertEqual(r.stdout.splitlines(), expected)
 
-    def test_disabled(self):
+    def test_manual_remote_modes_require_opt_in(self):
         self.add("a")
-        r = self.run_cli("--apply", "a", env_extra={"WK_RC_ARCHIVE": "0"})
-        self.assertEqual(self.api.requests, [])
-        self.assertIn("無効", r.stdout)
+        self.api.pages[""] = ([item(self.CSE)], None)
+        for value in (None, "", "0", "true"):
+            env = self.env()
+            env.pop("WK_RC_ARCHIVE")
+            if value is not None:
+                env["WK_RC_ARCHIVE"] = value
+            for mode in ([], ["--check-remote"], ["--apply"]):
+                with self.subTest(value=value, mode=mode):
+                    r = subprocess.run([str(SCRIPT.parent / "sc"), "rc-archive", *mode, "a"],
+                                       env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(self.api.requests, [])
+                    self.assertIn("WK_RC_ARCHIVE=1" if mode else "WOULD-ARCHIVE a ", r.stdout)
+
+    def test_archive_sweep_requires_opt_in(self):
+        self.add("a")
+        self.api.pages[""] = ([item(self.CSE)], None)
+        env = self.env()
+        env.pop("WK_RC_ARCHIVE")
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                if enabled:
+                    env["WK_RC_ARCHIVE"] = "1"
+                r = subprocess.run([str(SCRIPT.parent / "sc"), "archive", "--apply"],
+                                   env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                if enabled:
+                    self.assertEqual(len(self.api.posts()), 1)
+                else:
+                    self.assertEqual(self.api.requests, [])
+                    self.assertNotIn("rc-archive", r.stdout)
 
     def test_json_output(self):
         self.add("a")

@@ -28,14 +28,14 @@ class HubCompatibilityTests(unittest.TestCase):
             r = subprocess.run([str(ROOT / 'bin' / exe), '--help'], env=self.env, capture_output=True, text=True)
             self.assertIn('sc', r.stdout + r.stderr)
 
-    def test_config_fallback_and_precedence(self):
-        old = self.home / '.config/wk/wk.conf'; old.parent.mkdir(parents=True)
-        new = self.home / '.config/sc/sc.conf'; new.parent.mkdir(parents=True)
+    def test_config_ignores_legacy_and_reads_sc(self):
+        old = self.home / '.config' / 'wk' / 'wk.conf'; old.parent.mkdir(parents=True)
+        new = self.home / '.config/sc/sc.conf'; new.parent.mkdir(parents=True, exist_ok=True)
         old.write_text('SC_TEST_VALUE=old\n')
-        script = '. "$1"; wk_load_hub_config; printf "%s" "$SC_TEST_VALUE"'
+        script = '. "$1"; wk_load_hub_config; printf "%s" "${SC_TEST_VALUE:-unset}"'
         def read():
             return subprocess.check_output(['bash', '-c', script, 'bash', str(ROOT / 'bin/wk-common.sh')], env=self.env, text=True)
-        self.assertEqual(read(), 'old')
+        self.assertEqual(read(), 'unset')
         new.write_text('SC_TEST_VALUE=new\n')
         self.assertEqual(read(), 'new')
         self.assertEqual(old.read_text(), 'SC_TEST_VALUE=old\n')
@@ -63,14 +63,14 @@ class HubCompatibilityTests(unittest.TestCase):
     def test_fresh_install_uses_sc_names(self):
         subprocess.run(['bash', str(ROOT / 'install.sh')], env=self.env, capture_output=True, check=True)
         self.assertTrue((self.home / '.config/sc/sc.conf').is_file())
-        self.assertFalse((self.home / '.config/wk/wk.conf').exists())
+        self.assertFalse((self.home / '.config' / 'wk' / 'wk.conf').exists())
         self.assertFalse((self.home / 'Library/LaunchAgents').exists())
         jobs = self.home / '.config/sc/launchagents'
         for name in ('sc-spawner', 'sc-archive', 'sc-stale-sweep'):
             self.assertTrue((jobs / ('com.test.' + name + '.plist')).is_file())
 
     def test_installer_keeps_old_config_and_job(self):
-        old = self.home / '.config/wk/wk.conf'; old.parent.mkdir(parents=True); old.write_text('RC_NAME=legacy\n')
+        old = self.home / '.config' / 'wk' / 'wk.conf'; old.parent.mkdir(parents=True); old.write_text('RC_NAME=legacy\n')
         jobs = self.home / 'Library/LaunchAgents'; jobs.mkdir(parents=True)
         job = jobs / 'com.test.wk-spawner.plist'; job.write_text('legacy job')
         (jobs / 'com.test.sc-spawner.plist').write_text('previous new job')
@@ -78,7 +78,7 @@ class HubCompatibilityTests(unittest.TestCase):
         subprocess.run(['bash', str(ROOT / 'install.sh')], env=self.env, capture_output=True, check=True)
         self.assertEqual(job.read_text(), 'legacy job')
         self.assertEqual(old.read_text(), 'RC_NAME=legacy\n')
-        self.assertFalse((self.home / '.config/sc/sc.conf').exists())
+        self.assertTrue((self.home / '.config/sc/sc.conf').is_file())
         self.assertEqual((jobs / 'com.test.sc-spawner.plist').read_text(), 'previous new job')
         self.assertEqual((jobs / 'com.test.sc-spawner.plist.blocked').read_text(), 'earlier backup')
         self.assertFalse((jobs / 'com.test.sc-spawner.plist.blocked.1').exists())
@@ -197,12 +197,12 @@ class HubCompatibilityTests(unittest.TestCase):
         self.assertEqual(job.read_text(), 'custom')
 
     def test_guard_config_precedence(self):
-        old = self.home / '.config/wk/wk.conf'; old.parent.mkdir(parents=True); old.write_text('RC_NAME=old\n')
+        old = self.home / '.config' / 'wk' / 'wk.conf'; old.parent.mkdir(parents=True); old.write_text('RC_NAME=old\n')
         new = self.home / '.config/sc/sc.conf'; new.parent.mkdir(parents=True)
         script = 'import sys; d={}; exec(open(sys.argv[1]).read().rsplit("\\nmain()",1)[0],d); print(d["RC_NAME"])'
         cmd = ['python3', '-c', script, str(ROOT / 'hooks/guard-remote-control-host-kill.py')]
         def read(): return subprocess.check_output(cmd, env=self.env, text=True).strip()
-        self.assertEqual(read(), 'old')
+        self.assertNotEqual(read(), 'old')
         old.unlink(); new.write_text('RC_NAME=new\n'); self.assertEqual(read(), 'new')
         old.write_text('RC_NAME=old\n'); self.assertEqual(read(), 'new')
         new.write_text('PREFIX=from_config\nRC_NAME=first\nRC_NAME="$PREFIX"\n'); self.assertEqual(read(), 'from_config')
@@ -210,7 +210,7 @@ class HubCompatibilityTests(unittest.TestCase):
         self.env['SC_CONF_FILE'] = str(custom); self.assertEqual(read(), 'custom')
 
     def test_config_directory_initialized_before_source(self):
-        old = self.home / '.config/wk/wk.conf'; old.parent.mkdir(parents=True)
+        old = self.home / '.config/sc/sc.conf'; old.parent.mkdir(parents=True)
         old.write_text('WK_PROJECTS_CONF="$WK_CONF_DIR/projects.conf"\n')
         script = 'set -u; . "$1"; wk_load_hub_config; printf %s "$WK_PROJECTS_CONF"'
         cmd = ['bash', '-c', script, 'bash', str(ROOT / 'bin/wk-common.sh')]

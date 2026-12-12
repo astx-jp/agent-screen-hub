@@ -29,7 +29,7 @@ class SidRecoverTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.home = self.base / "home"
-        self.conf = self.home / ".config/wk"
+        self.conf = self.home / ".config/sc"
         self.conf.mkdir(parents=True)
         self.sid_dir = self.home / ".local/share/wk-spawn/sid"
         self.sid_dir.mkdir(parents=True)
@@ -61,9 +61,9 @@ printf '0\\n' > "$TEST_ALIVE"
 exit 1
 ''')
         self.screen.chmod(0o700)
-        # wk.conf is sourced after wk-common.sh. Override only OS probes;
+        # sc.conf is sourced after wk-common.sh. Override only OS probes;
         # transcript identity, locks, validation and publication remain real.
-        (self.conf / "wk.conf").write_text('''
+        (self.conf / "sc.conf").write_text('''
 wk_find_claude_pid() {
   printf 'pid %s %s\\n' "$1" "$2" >> "$TEST_PROBE_LOG"
   [ "$1" = 4242 ] && [ "$2" = "$WK_CLAUDE_BIN" ] || return 1

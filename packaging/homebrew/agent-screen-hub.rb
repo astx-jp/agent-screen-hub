@@ -1,8 +1,8 @@
 class AgentScreenHub < Formula
   desc "Manage named coding-agent sessions on macOS"
   homepage "https://github.com/astx-jp/agent-screen-hub"
-  url "https://github.com/astx-jp/agent-screen-hub/archive/refs/tags/v0.1.1.tar.gz"
-  sha256 "60ad26e0d6ef0d26725c1948b4590179943da486ab765b076d6fca5f919340ca"
+  url "https://github.com/astx-jp/agent-screen-hub/archive/refs/tags/v0.1.2.tar.gz"
+  sha256 "941d0a4e212fd6707dd033daf627d7600929662d05f663b3d19764d9c53c6de4"
   license "MIT"
 
   depends_on :macos
@@ -13,7 +13,7 @@ class AgentScreenHub < Formula
     libexec.install "bin", "config", "hooks", "launchagents", "install.sh"
     (libexec/".setup-bin-dir").write "#{opt_libexec}/bin\n"
     (libexec/"bin/python3").make_symlink Formula["python@3.13"].opt_bin/"python3.13"
-    %w[sc sc-req sc-spawn sc-spawner.sh wk wk-req wk-spawn wk-spawner.sh].each do |name|
+    %w[sc sc-req sc-mcp sc-spawn sc-spawner.sh wk wk-req wk-mcp wk-spawn wk-spawner.sh].each do |name|
       (bin/name).write <<~SH
         #!/bin/bash
         if [ -z "${VIRTUAL_ENV:-}" ]; then export PATH="#{opt_libexec}/bin:$PATH"; fi

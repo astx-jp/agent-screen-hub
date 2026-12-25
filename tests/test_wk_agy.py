@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -25,7 +26,7 @@ from pathlib import Path
 home = Path.home()
 args = sys.argv[1:]
 log = Path(args[args.index("--log-file") + 1])
-(home / "launch.json").write_text(json.dumps({"cwd": os.getcwd(), "argv": args, "env": {k: os.environ.get(k) for k in ("WK_SESSION_NAME", "WK_AGENT", "WK_DEPTH", "WK_ROOT", "CLAUDE_CODE_SESSION_ID")}}))
+(home / "launch.json").write_text(json.dumps({"cwd": os.getcwd(), "argv": args, "env": {k: os.environ.get(k) for k in ("WK_SESSION_NAME", "WK_AGENT", "WK_DEPTH", "WK_ROOT", "CLAUDE_CODE_SESSION_ID")}, "git_env": {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}}))
 if "--conversation" in args or "--continue" in args:
     if "--conversation" in args:
         sid = args[args.index("--conversation") + 1]
@@ -122,6 +123,9 @@ class AgyTests(unittest.TestCase):
         self.viewport.write_text(IDLE)
         executables = self.home / ".local/bin"
         executables.mkdir(parents=True)
+        # sc-spawner resets PATH, starting with the fixture's ~/.local/bin.
+        if os.environ.get("WK_VERIFY_PS"):
+            (executables / "ps").symlink_to(os.environ["WK_VERIFY_PS"])
         self.agy = executables / "agy"
         self.gemini = executables / "gemini"
         self.screen = executables / "screen"
@@ -143,7 +147,7 @@ class AgyTests(unittest.TestCase):
             'wk_self_asid() { return 1; }\n'
         )
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith(("WK_", "CLAUDE_"))
+                    if not key.startswith(("WK_", "SC_", "CLAUDE_"))
                     and key not in {"STY", "SCREENDIR", "BASH_ENV"}}
         self.env.update(
             HOME=str(self.home), WK_AGY_BIN=str(self.agy), WK_SCREEN=str(self.screen),
@@ -155,6 +159,318 @@ class AgyTests(unittest.TestCase):
             WK_SPAWN_CANCEL_GRACE_SEC="0",
             WK_SPAWN_WAIT_POLL_SEC="0.05", FAKE_SID=SID,
         )
+        # /bin/ps cannot run in the verification sandbox; sc uses the prepared copy by this name.
+        if os.environ.get("WK_VERIFY_PS"):
+            self.env["WK_VERIFY_PS"] = os.environ["WK_VERIFY_PS"]
+
+    def init_auto_repo(self):
+        for args in (('init', '-q'), ('config', 'user.name', 'Test'),
+                     ('config', 'user.email', 'test@example.invalid'),
+                     ('commit', '--allow-empty', '-qm', 'initial')):
+            subprocess.run(['git', '-C', str(self.project), *args], check=True,
+                           capture_output=True, env=self.env)
+
+    def test_auto_checkout_cancellation_prevents_screen_launch(self):
+        self.init_auto_repo()
+        requests = self.home / '.local/share/wk-spawn/requests'
+        requests.mkdir(parents=True)
+        hook = self.project / '.git/hooks/post-checkout'
+        hook.write_text('#!/bin/sh\ntouch "$HOME/.local/share/wk-spawn/requests/test.cancel"\n')
+        hook.chmod(0o700)
+        self.env['WK_SPAWN_REQUEST_ID'] = 'test'
+        result = self.command('wk', 'new', 'cancelled', '--agent', 'agy', '--auto', self.project, check=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('cancel', result.stderr)
+        self.assertFalse((self.home / 'launch.json').exists())
+        self.assertEqual(self.auto_worktrees(), [])
+
+    def auto_worktrees(self):
+        listing = subprocess.check_output(['git', '-C', str(self.project), 'worktree', 'list', '--porcelain'],
+                                          env=self.env, text=True)
+        self.assertEqual(listing.count('-wk-auto-'), len(list(self.home.glob(self.project.name + '-wk-auto-*'))))
+        return re.findall(r'^worktree (.*-wk-auto-.*)$', listing, re.MULTILINE)
+
+    def test_auto_cancel_during_checkout_stops_the_hook(self):
+        self.init_auto_repo()
+        requests = self.home / '.local/share/wk-spawn/requests'
+        requests.mkdir(parents=True)
+        hook = self.project / '.git/hooks/post-checkout'
+        hook.write_text('#!/bin/sh\ntouch "$HOME/.local/share/wk-spawn/requests/test.cancel"\nsleep 60\n')
+        hook.chmod(0o700)
+        self.env['WK_SPAWN_REQUEST_ID'] = 'test'
+        started = time.monotonic()
+        result = self.command('wk', 'new', 'cancelled', '--agent', 'agy', '--auto', self.project, check=False)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('request cancelled: cancel-marker', result.stderr)
+        self.assertEqual(self.auto_worktrees(), [])
+
+    def test_auto_screen_failure_removes_the_unused_worktree(self):
+        self.init_auto_repo()
+        self.screen.write_text('#!/bin/sh\necho "No Sockets found"\nexit 1\n')
+        for agent in ('agy', 'gemini'):
+            with self.subTest(agent=agent):
+                result = self.command('wk', 'new', 'broken' + agent, '--agent', agent, '--auto', self.project, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('screen launch failed', result.stderr)
+                self.assertEqual(self.auto_worktrees(), [], result.stderr)
+                self.assertEqual(list(self.ledger.glob('*.launching')), [])
+
+    def test_auto_unverified_launch_keeps_the_worktree(self):
+        self.init_auto_repo()
+        with (self.conf / 'sc.conf').open('a') as f:
+            f.write('\nwk_wait_for_launch() { WK_LAUNCH_VERIFY_REASON=forced; return 1; }\n')
+        result = self.wk('new', 'kept', '--agent', 'agy', '--auto', self.project, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.auto_worktrees()), 1)
+        self.assertEqual((self.ledger / 'kept-1.launching').read_text().strip(), self.auto_worktrees()[0])
+
+    def test_launch_whose_agent_already_ended_keeps_the_worktree(self):
+        self.init_auto_repo()
+        worktree = subprocess.run([sys.executable, str(ROOT / 'bin/wk_auto_worktree.py'), str(self.project)],
+                                  env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        with (self.conf / 'sc.conf').open('a') as f:
+            f.write('\nwk_wait_for_launch() { WK_LAUNCH_VERIFY_REASON=ended; return 1; }\n'
+                    'wk_session_lifecycle_state() { echo absent; }\n')
+        result = self.wk('new', 'child', '--exact-name', '--agent', 'agy', worktree, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('session child uses it', self.remove_worktree(worktree).stderr)
+        self.assertTrue(Path(worktree).is_dir())
+
+    def remove_worktree(self, path):
+        return subprocess.run([sys.executable, str(ROOT / 'bin/wk_auto_worktree.py'), '--remove', str(self.project), path],
+                              env=self.env, capture_output=True, text=True)
+
+    def test_worktree_is_in_use_from_the_request_to_the_session_record(self):
+        self.init_auto_repo()
+        worktree = subprocess.run([sys.executable, str(ROOT / 'bin/wk_auto_worktree.py'), str(self.project)],
+                                  env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        agent = self.agy.read_text()
+        self.agy.write_text(agent + 'import glob\n(home / "records").write_text(" ".join(sorted('
+                            'Path(p).suffix for p in glob.glob(str(home / ".local/share/wk-spawn/requests/*"))'
+                            ' + glob.glob(str(home / ".local/share/wk-spawn/sid/child*")))))\n')
+        self.start_spawner()
+        self.command('wk-req', 'child', '--exact-name', '--agent', 'agy', worktree)
+        during = (self.home / 'records').read_text().split()
+        self.assertIn('.claimed', during)
+        self.assertIn('.launching', during)
+        self.assertNotIn('.req', during)
+        self.assertNotIn('.sid', during)
+        self.assertEqual(self.record('child')[1], worktree)
+        self.assertFalse((self.ledger / 'child.launching').exists())
+        requests = self.ledger.parent / 'requests'
+        deadline = time.monotonic() + 10
+        while list(requests.glob('*.claimed')) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(list(requests.glob('*.claimed')), [])
+
+    def test_additional_directory_keeps_the_worktree_after_launch(self):
+        self.init_auto_repo()
+        self.start_spawner()
+        def create():
+            return subprocess.run([sys.executable, str(ROOT / 'bin/wk_auto_worktree.py'), str(self.project)],
+                                  env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        first, second = create(), create()
+        self.command('wk-req', 'child', '--exact-name', '--agent', 'agy',
+                     '--add-dir', first, '--add-dir', second, self.project)
+        requests = self.ledger.parent / 'requests'
+        deadline = time.monotonic() + 10
+        while list(requests.glob('*.claimed')) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(list(requests.glob('*.claimed')), [])
+        self.assertEqual(self.record('child')[1], str(self.project))
+        self.observe_conversations(SID)
+        for step in ('launched', 'restarted'):
+            with self.subTest(step=step):
+                if step == 'restarted':
+                    self.wk('restart', 'child')
+                for worktree in (first, second):
+                    self.assertIn('session child uses it', self.remove_worktree(worktree).stderr)
+                    self.assertTrue(Path(worktree).is_dir())
+
+    def test_relative_additional_directory_keeps_the_worktree(self):
+        self.init_auto_repo()
+        worktree = subprocess.run([sys.executable, str(ROOT / 'bin/wk_auto_worktree.py'), str(self.project)],
+                                  env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        # agy resolves it from its own working directory.
+        self.wk('new', 'child', '--exact-name', '--agent', 'agy', '--add-dir', '../' + Path(worktree).name, self.project)
+        self.assertIn('session child uses it', self.remove_worktree(worktree).stderr)
+
+    def test_failed_launch_does_not_keep_the_additional_directory(self):
+        self.init_auto_repo()
+        worktree = subprocess.run([sys.executable, str(ROOT / 'bin/wk_auto_worktree.py'), str(self.project)],
+                                  env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        self.screen.write_text('#!/bin/sh\necho "No Sockets found"\nexit 1\n')
+        result = self.wk('new', 'child', '--exact-name', '--agent', 'agy', '--add-dir', worktree, self.project, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.remove_worktree(worktree).returncode, 0)
+        self.assertFalse(Path(worktree).exists())
+
+    def test_session_without_a_record_keeps_its_worktree(self):
+        self.init_auto_repo()
+        worktree = subprocess.run([sys.executable, str(ROOT / 'bin/wk_auto_worktree.py'), str(self.project)],
+                                  env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        # Claude runs, but never writes a transcript.
+        self.agy.write_text('#!/usr/bin/env python3\nimport json, os, pathlib, sys\n'
+                            '(pathlib.Path.home() / "launch.json").write_text('
+                            'json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}))\n')
+        self.env.update(WK_CLAUDE_BIN=str(self.agy), WK_SID_DETECT_TIMEOUT_SEC='0')
+        result = self.wk('new', 'child', '--exact-name', worktree, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.ledger / 'child.sid').exists(), result.stderr)
+        kept = self.remove_worktree(worktree)
+        self.assertIn('starting session child uses it', kept.stderr)
+        self.assertTrue(Path(worktree).is_dir())
+
+    def test_failed_gemini_registration_keeps_its_worktree(self):
+        self.init_auto_repo()
+        # The window opens, but the session record cannot be written.
+        blocked = self.home / 'gemini-state'
+        blocked.mkdir()
+        self.env['WK_GEMINI_STATE_DIR'] = str(blocked)
+        self.gemini.write_text(self.gemini.read_text() + 'Path(os.environ["HOME"], "gemini-state").chmod(0o500)\n')
+        self.addCleanup(blocked.chmod, 0o700)
+        result = self.command('wk', 'new', 'child', '--exact-name', '--agent', 'gemini', '--auto', self.project, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        worktree, = self.auto_worktrees()
+        self.assertEqual((self.ledger / 'child.launching').read_text().strip(), worktree)
+        self.assertIn('starting session child uses it', self.remove_worktree(worktree).stderr)
+
+    def start_auto(self, name):
+        self.init_auto_repo()
+        self.start_spawner()
+        self.wk('new', name, '--exact-name', '--agent', 'agy', '--auto', self.project)
+        self.observe_conversations(SID)
+        cwd = self.launch()['cwd']
+        self.assertIn('--dangerously-skip-permissions', self.launch()['argv'])
+        return cwd
+
+    def test_restart_keeps_auto_in_the_dedicated_worktree(self):
+        cwd = self.start_auto('unattended')
+        for command in ('restart', 'resume'):
+            with self.subTest(command=command):
+                if command == 'resume':
+                    self.wk('suspend', 'unattended')
+                self.env['GIT_DIR'] = str(self.project / '.git')
+                result = self.wk(command, 'unattended')
+                del self.env['GIT_DIR']
+                launch = self.launch()
+                self.assertEqual(launch['cwd'], cwd)
+                self.assertIn('--dangerously-skip-permissions', launch['argv'])
+                self.assertEqual(launch['argv'][-2:], ['--conversation', SID])
+                self.assertIsNone(launch['git_env']['GIT_DIR'])
+                self.assertNotIn('WARNING', result.stderr)
+        self.assertEqual(self.auto_worktrees(), [cwd])
+
+    def test_restart_without_auto_record_uses_normal_permissions(self):
+        cwd = self.start_auto('unrecorded')
+        (self.ledger.parent / 'auto/unrecorded.auto').unlink()
+        result = self.wk('restart', 'unrecorded')
+        self.assertEqual(self.launch()['cwd'], cwd)
+        self.assertNotIn('--dangerously-skip-permissions', self.launch()['argv'])
+        self.assertIn('WARNING unrecorded', result.stderr)
+
+    def test_failed_normal_launch_does_not_leave_the_auto_record(self):
+        cwd = self.start_auto('relaunched')
+        self.wk('status', 'relaunched', '--json')
+        self.wk('kill', 'relaunched')
+        conf = self.conf / 'sc.conf'
+        usual = conf.read_text()
+        # The first check passes, so the sid is published; the last one fails.
+        conf.write_text(usual + '\nwk_wait_for_launch() { if [ -e "$HOME/checked" ]; then '
+                        'WK_LAUNCH_VERIFY_REASON=forced; return 1; fi; touch "$HOME/checked"; WK_LAUNCH_PID=42421; }\n')
+        result = self.wk('new', 'relaunched', '--exact-name', '--agent', 'agy', '--resume', SID, cwd, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('forced', result.stderr)
+        self.assertEqual(self.record('relaunched')[:2], [SID, cwd])
+        conf.write_text(usual)
+        self.wk('kill', 'relaunched')
+        self.wk('admission-reclaim', 'relaunched', '--confirmed-stopped')
+        self.wk('restart', 'relaunched')
+        self.assertNotIn('--dangerously-skip-permissions', self.launch()['argv'])
+
+    def test_restart_outside_the_dedicated_worktree_uses_normal_permissions(self):
+        self.start_spawner()
+        self.wk('new', 'plain', '--exact-name', '--agent', 'agy', self.project)
+        self.observe_conversations(SID)
+        record = self.ledger.parent / 'auto/plain.auto'
+        self.assertFalse(record.exists())
+        record.parent.mkdir(exist_ok=True)
+        record.write_text(f'{self.project}\n')
+        result = self.wk('restart', 'plain')
+        self.assertNotIn('--dangerously-skip-permissions', self.launch()['argv'])
+        self.assertIn('WARNING plain', result.stderr)
+        self.assertFalse(record.exists())
+
+    def test_claude_restart_keeps_auto_in_the_dedicated_worktree(self):
+        self.init_auto_repo()
+        cwd = subprocess.run([sys.executable, str(ROOT / 'bin/wk_auto_worktree.py'), str(self.project)],
+                             env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        self.ledger.mkdir(parents=True)
+        (self.ledger / 'alias.sid').write_text(f'{SID}\t{cwd}\t-\tclaude-launch\n')
+        transcript = self.home / '.claude/projects' / re.sub(r'[^A-Za-z0-9]', '-', cwd)
+        transcript.mkdir(parents=True)
+        (transcript / f'{SID}.jsonl').write_text('{"type":"user"}\n')
+        record = self.ledger.parent / 'auto/alias.auto'
+        record.parent.mkdir()
+        record.write_text(cwd + '\n')
+        self.agy.write_text('#!/usr/bin/env python3\nimport json, os, pathlib, sys\n'
+                            '(pathlib.Path.home() / "launch.json").write_text('
+                            'json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}))\n')
+        self.env.update(WK_CLAUDE_BIN=str(self.agy), WK_RESUME_DIALOG_WATCH_SEC='0')
+        self.start_spawner()
+        self.wk('restart', 'alias', check=False)
+        self.assertEqual(self.launch()['cwd'], cwd)
+        self.assertIn('--dangerously-skip-permissions', self.launch()['argv'])
+        self.assertIn(SID, self.launch()['argv'])
+
+    def test_terminated_auto_launch_cleans_the_checkout(self):
+        self.init_auto_repo()
+        hook = self.project / '.git/hooks/post-checkout'
+        hook.write_text('#!/bin/sh\ntouch "$HOME/hook-started"\nsleep 60\n')
+        hook.chmod(0o700)
+        launch = subprocess.Popen([ROOT / 'bin/wk', 'new', 'stopped', '--agent', 'agy', '--auto', str(self.project)],
+                                  env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 20
+        while not (self.home / 'hook-started').exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue((self.home / 'hook-started').exists())
+        launch.terminate()
+        self.assertNotEqual(launch.wait(timeout=20), 0)
+        self.assertEqual(self.auto_worktrees(), [])
+        self.assertEqual(list((self.ledger / '.locks').iterdir()), [])
+
+    def test_restart_auto_flag_is_internal(self):
+        result = self.command('wk-req', 'direct', '--agent', 'agy', '--restart-auto', self.project, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--restart-auto', result.stderr)
+
+    def test_help_explains_the_auto_worktree(self):
+        for binary, args in (('wk', ('new', '--help')), ('wk-req', ('--help',)), ('wk', ('--help',))):
+            with self.subTest(binary=binary, args=args):
+                self.assertIn('-wk-auto-', self.command(binary, *args, check=False).stdout)
+
+    def test_auto_launch_clears_git_context(self):
+        self.init_auto_repo()
+        self.env.update(GIT_DIR=str(self.project/'.git'), GIT_WORK_TREE=str(self.project),
+                        GIT_INDEX_FILE=str(self.project/'.git/index'))
+        result = self.command('wk', 'new', 'isolated', '--agent', 'agy', '--auto', self.project, check=False)
+        self.assertTrue((self.home/'launch.json').exists(), result.stdout + result.stderr)
+        launch = json.loads((self.home/'launch.json').read_text())
+        self.assertNotEqual(launch['cwd'], str(self.project))
+        for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'):
+            self.assertIsNone(launch['git_env'][key])
+
+    def test_claude_auto_rechecks_allowed_directory_and_cleans_worktree(self):
+        self.init_auto_repo()
+        self.projects.write_text(f'limited|{self.project}|claude|{self.home}/account|{self.project.name}\n')
+        self.env['WK_CLAUDE_BIN'] = str(self.agy)
+        result = self.command('wk', 'new', 'limited', '--auto', self.project, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('許可dir', result.stderr)
+        listing = subprocess.check_output(['git', '-C', str(self.project), 'worktree', 'list', '--porcelain'], env=self.env, text=True)
+        self.assertNotIn('-wk-auto-', listing)
+        self.assertFalse((self.home/'launch.json').exists())
 
     def command(self, binary, *args, check=True):
         result = subprocess.run(
@@ -247,18 +563,47 @@ class AgyTests(unittest.TestCase):
         self.assertFalse(list((self.ledger.parent / "requests").glob("*.ctx")))
 
     def test_explicit_agent_launch_flags_and_cwd(self):
+        self.init_auto_repo()
         self.wk("new", "smoke", "--agent", "agy", "--auto", "--effort", "xhigh",
-                "--model", "gemini-4-neon-high", "--add-dir", self.project, self.project)
+                "--model", "gemini-4-neon-high", self.project)
         launch = self.launch()
-        self.assertEqual(launch["cwd"], str(self.project))
+        self.assertNotEqual(launch["cwd"], str(self.project))
         self.assertEqual(launch["argv"][2:], [
             "--remote-control", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high",
-            "--effort", "xhigh", "--add-dir", str(self.project),
+            "--effort", "xhigh",
         ])
         sid, cwd, agent, launch_id, _ = self.record("smoke-1")
-        self.assertEqual((sid, cwd, agent), (f"pending-{launch_id}", str(self.project), "agy"))
+        self.assertEqual((sid, cwd, agent), (f"pending-{launch_id}", launch["cwd"], "agy"))
         row = self.status("smoke-1")
         self.assertEqual((row["agent"], row["state"], row["session_id"]), ("agy", "idle", None))
+
+    def test_auto_req_verifies_the_created_worktree(self):
+        self.init_auto_repo()
+        self.start_spawner()
+        result = self.command('wk-req', 'auto', '--agent', 'agy', '--auto', self.project)
+        launched = self.launch()['cwd']
+        self.assertNotEqual(launched, str(self.project))
+        self.assertIn(launched, result.stdout)
+        self.assertEqual(self.record('auto-1')[1], launched)
+
+    def test_auto_rejects_extra_directories(self):
+        result = self.wk('new', 'auto', '--agent', 'agy', '--auto', '--add-dir', self.project,
+                         self.project, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--add-dir', result.stderr)
+        self.assertFalse((self.home/'launch.json').exists())
+
+    def test_auto_admission_rejection_creates_no_worktree(self):
+        self.init_auto_repo()
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        (self.ledger.parent/'reservations.json').write_text(json.dumps({
+            'old': {'name': 'other', 'agent': 'run-claude', 'parent': '', 'root': 'human',
+                    'depth': 1, 'owner': os.getpid(), 'start': 'old'}}))
+        self.env['SC_MAX_ACTIVE_GLOBAL'] = '1'
+        result = self.wk('new', 'denied', '--agent', 'agy', '--auto', self.project, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(list(self.home.glob(self.project.name+'-wk-auto-*')))
+        self.assertFalse((self.home/'launch.json').exists())
 
     def test_remote_url_and_plain(self):
         self.wk("new", "smoke", "--agent", "agy", "--plain", self.project)
@@ -282,6 +627,7 @@ class AgyTests(unittest.TestCase):
         self.assertIn("URL未検出", result.stdout)
 
     def test_explicit_gemini_routes_new_and_req_to_the_gemini_adapter(self):
+        self.init_auto_repo()
         for binary, base in [("wk", "alias"), ("wk-req", "configured")]:
             with self.subTest(binary=binary):
                 prefix = ("new",) if binary == "wk" else ()
@@ -291,7 +637,8 @@ class AgyTests(unittest.TestCase):
                 record = json.loads(path.read_text())
                 launch = json.loads((self.home / "gemini-launch.json").read_text())
                 self.assertEqual(record["agent"], "gemini")
-                self.assertEqual(launch["cwd"], str(self.project))
+                self.assertNotEqual(launch["cwd"], str(self.project))
+                self.assertEqual(launch["cwd"], record["cwd"])
                 self.assertEqual(launch["argv"], [
                     "--skip-trust", "--session-id", record["session_id"], "--approval-mode", "yolo",
                 ])

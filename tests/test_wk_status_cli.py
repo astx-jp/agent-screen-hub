@@ -24,8 +24,9 @@ class StatusCliTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         # 呼び出し元の WK_* 設定(WK_CONF_DIR 等)も引き継がない。
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("WK_")}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("WK_", "SC_CONF_FILE"))}
         self.env["HOME"] = tmp.name
+        self.env["WK_TMP_DIR"] = str(Path(tmp.name) / "wk")
 
     def test_status_help_defines_every_status_column_and_monitoring_caveat(self) -> None:
         for command in ([str(WK), "--help"], [str(WK), "status", "--help"]):
@@ -153,7 +154,7 @@ class StatusCliTests(unittest.TestCase):
                         encoding="utf-8",
                     )
 
-                env = os.environ.copy()
+                env = {k: v for k, v in os.environ.items() if k != "SC_CONF_FILE"}
                 env.update(
                     {
                         "HOME": str(home),

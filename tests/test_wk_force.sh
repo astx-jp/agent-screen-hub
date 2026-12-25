@@ -2,7 +2,7 @@
 # Mock-only regression tests for one-shot --force composer clearing.
 set -euo pipefail
 # Hermetic: wk sessions export WK_* (WK_PROJECTS_CONF, WK_SCREEN, ...); never inherit them.
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 
 # A wk-managed session (this script may itself be running inside one) exports
@@ -62,7 +62,7 @@ done
 render() {
   case "$(<"$FAKE_STATE")" in
     empty) printf '──── test ────\n❯ \n────────────────\n' ;;
-    draft|uncleared) printf '──── test ────\n❯ retained draft\n────────────────\n' ;;
+    draft|uncleared) printf '──── test ────\n❯\302\240retained draft\n────────────────\n' ;;
     queued) printf '  ❯ queued user input\n──── test ────\n❯ Press up to edit queued messages\n────────────────\n' ;;
     choice) printf 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel · Tab to amend\n' ;;
     busy) printf '· Thinking… (1s)\n──── test ────\n❯ \n────────────────\n' ;;

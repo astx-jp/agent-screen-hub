@@ -1,7 +1,7 @@
 #!/bin/bash
 # wk-req --prompt-file / hints.conf の回帰テスト(セッションは起動しない)。
 set -euo pipefail
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/bin/wk-common.sh"

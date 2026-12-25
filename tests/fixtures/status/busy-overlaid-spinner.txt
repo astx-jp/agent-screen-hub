@@ -4,7 +4,7 @@
 ⏺ Bash(git status --short | wc -l)
 
 ──────────────────────────────────────────────────
-❯ 
+❯ 
 ──────────────────────────────────────────────────
   ad· Example — Expert-led online courses deliver in-demand career…          /rc
   ctx 193.1k/1.0M (19%) · 残り 806k

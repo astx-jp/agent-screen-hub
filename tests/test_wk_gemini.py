@@ -36,6 +36,7 @@ class GeminiTests(unittest.TestCase):
                                       'WK_CODEX_STATE_DIR': str(self.base / 'codex'),
                                       'WK_SKIP_GEMINI': '0'})
         env.start(); self.addCleanup(env.stop)
+        for key in ('SC_CONF_FILE', 'WK_CONF_DIR'): os.environ.pop(key, None)
         self.windows = set()      # 生きている screen 窓(wkg- を除いた名前)
         self.state = {}           # 名前 -> idle / busy
         self.launched = []
@@ -92,6 +93,15 @@ class GeminiTests(unittest.TestCase):
             command = run.call_args.args[0][-1]
             self.assertIn('-u WK_STATE_FILE', command)
             self.assertIn('-u WK_LAUNCH_ID', command)
+
+    def test_auto_launch_clears_git_overrides_in_screen_command(self):
+        with patch.object(wk, 'screen_bin', return_value='/fake/screen'), \
+             patch.object(wk, 'gemini_bin', return_value='/fake/gemini'), \
+             patch.object(wk.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run, \
+             patch.object(wk, 'wait_ready', return_value=True):
+            real_launch({'name': 'child', 'cwd': str(self.cwd), 'session_id': 'id', 'approval_mode': 'yolo'}, False)
+        for key in wk.codex.auto_worktree_module().GIT_OVERRIDES:
+            self.assertIn('-u ' + key, run.call_args.args[0][-1])
 
     def test_guard_failed_readiness_keeps_window_and_counts_unverified(self):
         ancestry = patch.dict(os.environ, {'WK_SESSION_NAME': 'parent', 'WK_AGENT': 'claude', 'WK_DEPTH': '1', 'WK_ROOT': 'root'})
@@ -180,10 +190,47 @@ class GeminiTests(unittest.TestCase):
         self.assertEqual(len(self.launched), 2)
 
     def test_auto_maps_to_yolo_and_suffix_numbering(self):
-        self.run_main('new', 'gex', '--suffix', 'cc', '--auto')
+        with patch.object(wk.codex, 'create_auto_worktree', return_value=str(self.cwd)):
+            self.run_main('new', 'gex', '--suffix', 'cc', '--auto')
         self.assertEqual(wk.records()['gex-1_cc']['approval_mode'], 'yolo')
         self.run_main('new', 'gex')
         self.assertIn('gex-2', wk.records())
+
+    def test_restart_keeps_yolo_only_in_a_dedicated_worktree(self):
+        for args in (('init', '-q'), ('config', 'user.name', 'Test'),
+                     ('config', 'user.email', 'test@example.invalid'),
+                     ('commit', '--allow-empty', '-qm', 'initial')):
+            subprocess.run(['git', '-C', str(self.cwd), *args], check=True, capture_output=True)
+        self.run_main('new', 'gex', '--auto')
+        record = wk.records()['gex-1']
+        for cwd, expected in ((record['cwd'], 'yolo'), (str(self.cwd), 'default')):
+            with self.subTest(cwd=cwd):
+                self.windows.clear()
+                wk.save(dict(record, cwd=cwd))
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(self.run_main('restart', 'gex-1')[0], 0)
+                self.assertEqual(self.launched[-1][3], expected)
+                self.assertEqual('WARNING' in err.getvalue(), expected == 'default')
+
+    def test_auto_checkout_does_not_hold_the_allocation_lock(self):
+        def checkout(cwd, validate=None):
+            self.assertEqual(self.run_main('new', 'second', '--agent', 'gemini', str(self.cwd))[0], 0)
+            return cwd
+        with patch.object(wk.codex, 'create_auto_worktree', side_effect=checkout):
+            self.assertEqual(self.run_main('new', 'gex', '--auto')[0], 0)
+        self.assertEqual(set(wk.records()), {'gex-1', 'second-1'})
+
+    def test_auto_rejection_does_not_create_worktree(self):
+        self.create()
+        with patch.object(wk.codex, 'create_auto_worktree') as checkout:
+            with self.assertRaises(ValueError):
+                self.run_main('new', 'gex-1', '--exact-name', '--auto')
+            checkout.assert_not_called()
+        with patch.object(wk.codex, 'create_auto_worktree') as checkout:
+            with patch.object(wk.codex, 'Admission', side_effect=ValueError('limit')):
+                with self.assertRaisesRegex(ValueError, 'limit'):
+                    self.run_main('new', 'gex', '--auto')
+            checkout.assert_not_called()
 
     def test_default_claude_and_codex_pass_through(self):
         self.assertEqual(self.run_main('new', 'claude-example')[0], wk.PASS)

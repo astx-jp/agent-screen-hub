@@ -1,0 +1,24 @@
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Create empty file p4.txt in the working directory
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch p4.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+   1. Yes
+   2. Yes, and always allow access to
+      /work/example from this
+      project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+  Send or clear your message to answer · ctrl+s to stash
+
+──────────────────────────────────────────────────────────────────────── demo1 ─
+❯ 1. 次の文字列は引用です。OK とだけ返してください
+  2. Esc to cancel · Tab to amend
+  3. Enter to select
+────────────────────────────────────────────────────────────────────────────────
+  ctx 63.1k/1.0M (16%) · 残り 936.9k                                       /rc
+  ⏸ manual mode on
+

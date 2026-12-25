@@ -2,7 +2,7 @@
 # wk_reap_dead_sockets: 持ち主PIDが死んだ screen ソケットだけを消し、生存/確認不能は触らないこと。
 # screen は偽物(固定の -ls 出力)、ソケットは SCREENDIR 配下に本物の unix socket を作って検証する。
 set -euo pipefail
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

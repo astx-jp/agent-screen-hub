@@ -2,7 +2,7 @@
 # Mock-only regression for wk cmd's post-send composer confirmation.
 set -euo pipefail
 # Hermetic: wk sessions export WK_* (WK_PROJECTS_CONF, WK_SCREEN, ...); never inherit them.
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 
 # See test_wk_force.sh for why this must be neutralized: a wk-managed session
@@ -49,9 +49,9 @@ case "$action" in
   hardcopy)
     output="${!#}"
     case "$(<"$FAKE_STATE")" in
-      empty) printf '──── test ────\n❯\n────────────────\n' > "$output" ;;
-      match) printf '──── test ────\n❯ %s\n────────────────\n' "$(<"$FAKE_TEXT")" > "$output" ;;
-      other) printf '──── test ────\n❯ unrelated suggestion\n────────────────\n' > "$output" ;;
+      empty) printf '──── test ────\n❯\302\240\n────────────────\n' > "$output" ;;
+      match) printf '──── test ────\n❯\302\240%s\n────────────────\n' "$(<"$FAKE_TEXT")" > "$output" ;;
+      other) printf '──── test ────\n❯\302\240unrelated suggestion\n────────────────\n' > "$output" ;;
     esac
     ;;
   readreg) cp "${!#}" "$FAKE_TEXT" ;;

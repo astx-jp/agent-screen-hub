@@ -135,7 +135,7 @@ class RcArchiveTest(unittest.TestCase):
 
     def env(self):
         return dict(
-            os.environ,
+            {k: v for k, v in os.environ.items() if k not in ("SC_CONF_FILE", "WK_CONF_DIR")},
             HOME=str(self.home),
             WK_STATE_DIR=str(self.state),
             WK_SID_DIR=str(self.sid),
@@ -484,6 +484,57 @@ class RcArchiveTest(unittest.TestCase):
         r = self.run_cli("--apply", "a", env_extra={"WK_SCREEN": str(self.root / "nonexistent")})
         self.assertIn("SKIP a liveness unknown", r.stdout)
         self.assertEqual(self.api.requests, [])
+
+    def test_transient_screen_failure_is_retried(self):
+        # 1 回目だけ失敗する screen -ls。取り直した一覧にある生存中の screen を見つける。
+        self.add("a")
+        flag = self.root / "screen-failed-once"
+        self.screen.write_text(f"#!/bin/sh\nif [ ! -e '{flag}' ]; then touch '{flag}'; exit 1; fi\n"
+                               "printf 'There is a screen on:\\n\\t4242.wk-a\\t(Detached)\\n'\n")
+        r = self.run_cli("--apply", "a")
+        self.assertTrue(flag.exists())
+        self.assertIn("SKIP a screen が生存", r.stdout)
+        self.assertEqual(self.api.requests, [])
+
+    def test_unknown_reason_names_the_failed_probe(self):
+        self.add("a")
+        bad = self.root / "bad"
+        bad.write_text("#!/bin/sh\necho 'boom detail' >&2\nexit 3\n")
+        bad.chmod(0o755)
+        for key, probe in (("WK_RC_PS", "ps"), ("WK_SCREEN", "screen -ls")):
+            with self.subTest(probe=probe):
+                r = self.run_cli("--apply", "a", env_extra={key: str(bad)})
+                self.assertIn(f"SKIP a liveness unknown({probe}: exit 3", r.stdout)
+                self.assertIn("boom detail", r.stdout)
+        r = self.run_cli("--apply", "a", env_extra={"WK_SCREEN": str(self.root / "nonexistent")})
+        self.assertIn("screen -ls: FileNotFoundError", r.stdout)
+        self.assertEqual(self.api.requests, [])
+
+    def test_unknown_right_before_post_is_not_reported_as_restart(self):
+        # 最初の判定は通り、POST 直前の確認で ps が失敗し続ける場合。送らず、理由も再起動と書かない。
+        self.add("a")
+        flag = self.root / "ps-ok-once"
+        ps = self.root / "ps"
+        ps.write_text(f"#!/bin/sh\nif [ -e '{flag}' ]; then exit 1; fi\ntouch '{flag}'\necho '    1 /sbin/launchd'\n")
+        ps.chmod(0o755)
+        self.api.get_seq[self.CSE] = [item(self.CSE), item(self.CSE)]
+        r = self.run_cli("--apply", "a", env_extra={"WK_RC_PS": str(ps)})
+        self.assertIn("liveness unknown(ps: exit 1", r.stdout)
+        self.assertNotIn("再起動", r.stdout)
+        self.assertEqual(self.api.posts(), [])
+
+    def test_sweep_reports_unknown_on_stderr(self):
+        self.add("a")
+        self.add("b", cse="cse_BBBB000000000000")
+        for mode in ([], ["--json"]):
+            with self.subTest(mode=mode):
+                r = self.run_cli("--apply", *mode, env_extra={"WK_RC_PS": "/usr/bin/false"})
+                self.assertEqual(r.returncode, 0)
+                self.assertIn("生存を判定できず 2 件を見送り", r.stderr)
+                self.assertIn("ps: exit 1", r.stderr)
+        self.assertEqual(self.api.requests, [])
+        r = self.run_cli()
+        self.assertEqual(r.stderr, "")
 
     def test_dead_screen_not_alive(self):
         self.add("a")

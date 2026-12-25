@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import warnings
 from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ class FakeRPC:
     thread = {}
     fail = None
     remote = {}
+    held_sandbox = None  # set when another client keeps the thread loaded; Codex then ignores overrides
 
     def __init__(self, **kwargs): pass
     def __enter__(self): return self
@@ -31,7 +33,12 @@ class FakeRPC:
         if method == self.fail:
             raise ValueError('simulated RPC failure')
         if method in {'thread/start', 'thread/resume', 'thread/read', 'thread/fork'}:
-            return {'thread': self.thread.copy()}
+            result = {'thread': self.thread.copy()}
+            if 'sandbox' in params or method == 'thread/resume':
+                mode = self.held_sandbox or params.get('sandbox', 'workspace-write')
+                result['sandbox'] = {'type': {'read-only': 'readOnly', 'workspace-write': 'workspaceWrite',
+                                              'danger-full-access': 'dangerFullAccess'}[mode]}
+            return result
         if method == 'turn/start':
             return {'turn': {'id': 'turn-1'}}
         if method == 'remoteControl/status/read':
@@ -55,6 +62,7 @@ class CodexTests(unittest.TestCase):
                                            'WK_SCREEN': str(self.screen_bin), 'WK_CLAUDE_TMP_ROOT': str(self.base / 'scratch'),
                                            'WK_SKIP_CODEX': '0', 'WK_CODEX_STATE_DIR': str(self.base / 'bindings')})
         self.env.start(); self.addCleanup(self.env.stop)
+        for key in ('SC_CONF_FILE', 'WK_CONF_DIR'): os.environ.pop(key, None)
         self.codex_home = patch.dict(os.environ, {'CODEX_HOME': str(self.base / '.codex')})
         self.codex_home.start(); self.addCleanup(self.codex_home.stop)
         self.bp = patch.object(wk, 'BASE', self.base / 'bindings')
@@ -65,6 +73,7 @@ class CodexTests(unittest.TestCase):
         self.screen.start(); self.addCleanup(self.screen.stop)
         FakeRPC.calls = []
         FakeRPC.fail = None
+        FakeRPC.held_sandbox = None
         FakeRPC.remote = {'status': 'connected', 'serverName': 'test-host', 'environmentId': 'env-test'}
         FakeRPC.thread = {'id': 'thread-exact', 'cwd': str(self.cwd), 'status': {'type': 'idle'}, 'turns': []}
 
@@ -101,6 +110,27 @@ class CodexTests(unittest.TestCase):
         project_config.write_text('[shell_environment_policy]\nexclude = []\n')
         config = wk.scratch_params('child', str(self.cwd), 'danger-full-access')['config']
         self.assertFalse('shell_environment_policy.exclude' in config)
+
+    def test_auto_environment_excludes_git_context(self):
+        home_config = self.base / '.codex/config.toml'
+        home_config.parent.mkdir()
+        home_config.write_text('[shell_environment_policy]\nexclude = ["PRIVATE_*"]\n')
+        config = {}
+        wk.protect_auto_env(config, str(self.cwd))
+        for name in ('PRIVATE_*', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'):
+            self.assertIn(name, config['shell_environment_policy.exclude'])
+
+    def test_auto_rechecks_account_allowed_directory(self):
+        for args in (('init', '-q'), ('config', 'user.name', 'Test'),
+                     ('config', 'user.email', 'test@example.invalid'),
+                     ('commit', '--allow-empty', '-qm', 'initial')):
+            subprocess.run(['git', '-C', str(self.cwd), *args], check=True, capture_output=True)
+        self.conf.write_text(f'ex|{self.cwd}|codex|{self.base}/account|{self.cwd.name}\n')
+        with self.assertRaisesRegex(ValueError, 'allowed_dirs'):
+            self.run_main('new', 'ex', '--auto')
+        listing = subprocess.check_output(['git', '-C', str(self.cwd), 'worktree', 'list', '--porcelain'], text=True)
+        self.assertNotIn('-wk-auto-', listing)
+        self.assertFalse(any(method == 'thread/start' for method, _ in FakeRPC.calls))
 
     def test_review_confirmation_failure_remains_unverified(self):
         with patch.object(wk, 'read', side_effect=ValueError('cwd mismatch')):
@@ -311,8 +341,151 @@ class CodexTests(unittest.TestCase):
             self.run_main('new', 'ex', str(self.base))
 
     def test_explicit_codex_overrides_claude(self):
-        self.run_main('req', 'claude-example', '--agent', 'codex', '--auto')
+        with patch.object(wk, 'create_auto_worktree', return_value=str(self.cwd)):
+            self.run_main('req', 'claude-example', '--agent', 'codex', '--auto')
         self.assertEqual(wk.records()['claude-example-1']['sandbox'], 'danger-full-access')
+
+    def test_auto_rejection_does_not_create_worktree(self):
+        self.create()
+        with patch.object(wk, 'create_auto_worktree') as checkout:
+            with self.assertRaises(ValueError):
+                self.run_main('new', 'ex-1', '--exact-name', '--auto')
+            checkout.assert_not_called()
+        with patch.object(wk, 'create_auto_worktree') as checkout:
+            with patch.object(wk, 'Admission', side_effect=ValueError('limit')):
+                with self.assertRaisesRegex(ValueError, 'limit'):
+                    self.run_main('new', 'ex', '--auto')
+            checkout.assert_not_called()
+
+    def init_repo(self):
+        for args in (('init', '-q'), ('config', 'user.name', 'Test'),
+                     ('config', 'user.email', 'test@example.invalid'),
+                     ('commit', '--allow-empty', '-qm', 'initial')):
+            subprocess.run(['git', '-C', str(self.cwd), *args], check=True, capture_output=True)
+
+    def test_auto_rejected_thread_removes_the_unused_worktree(self):
+        self.init_repo()
+        class RejectingRPC(FakeRPC):
+            error = wk.RPCError
+            def call(self, method, params):
+                if method == 'thread/start':
+                    raise self.error('thread/start failed')
+                return super().call(method, params)
+        with patch.object(wk, 'RPC', RejectingRPC):
+            with self.assertRaisesRegex(ValueError, 'thread/start failed'):
+                self.run_main('new', 'ex', '--auto')
+            self.assertEqual(list(self.base.glob('*-wk-auto-*')), [])
+            starting = self.base / '.local/share/wk-spawn/sid'
+            self.assertEqual(list(starting.glob('*.launching')), [])
+            # Without an answer the thread may exist, so its directory must stay.
+            RejectingRPC.error = TimeoutError
+            with self.assertRaises(TimeoutError):
+                self.run_main('new', 'other', '--auto', '--agent', 'codex', str(self.cwd))
+        worktree, = self.base.glob('*-wk-auto-*')
+        self.assertTrue(os.path.samefile((starting / 'other-1.launching').read_text().strip(), worktree))
+
+    def test_directory_is_recorded_until_the_session_is_registered(self):
+        record = self.base / '.local/share/wk-spawn/sid/ex-1.launching'
+        class NamingFails(FakeRPC):
+            def call(self, method, params):
+                if method == 'thread/start':
+                    seen.append(record.read_text().strip())
+                if method == 'thread/name/set':
+                    raise wk.RPCError('naming failed')
+                return super().call(method, params)
+        seen = []
+        with patch.object(wk, 'RPC', NamingFails):
+            with self.assertRaisesRegex(ValueError, 'naming failed'):
+                self.run_main('new', 'ex')
+            # The thread exists although it was never registered.
+            self.assertTrue(record.exists())
+        self.assertEqual(seen, [str(self.cwd.resolve())])
+
+    def test_auto_checkout_does_not_hold_the_allocation_lock(self):
+        def checkout(cwd, validate=None):
+            self.assertEqual(self.run_main('new', 'second', '--agent', 'codex', str(self.cwd))[0], 0)
+            with self.assertRaises(ValueError):
+                self.run_main('new', 'ex')
+            return cwd
+        with patch.object(wk, 'create_auto_worktree', side_effect=checkout):
+            self.assertEqual(self.run_main('new', 'ex', '--auto')[0], 0)
+        self.assertEqual(set(wk.records()), {'ex-1', 'second-1'})
+
+    def test_restart_keeps_full_access_only_in_a_dedicated_worktree(self):
+        self.init_repo()
+        path = wk.create_auto_worktree(str(self.cwd))
+        for cwd, auto, expected in ((path, True, 'danger-full-access'),
+                                    (str(self.cwd), True, 'workspace-write'),
+                                    (str(self.cwd), None, 'workspace-write'),
+                                    (str(self.cwd), False, 'danger-full-access')):
+            with self.subTest(cwd=cwd, auto=auto):
+                record = {'agent': 'codex', 'name': 'unattended', 'thread_id': 'thread-exact', 'cwd': cwd,
+                          'sandbox': 'danger-full-access', 'stopped': False}
+                if auto is not None:
+                    record['auto'] = auto
+                wk.save(record)
+                FakeRPC.calls = []
+                FakeRPC.thread['cwd'] = cwd
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(self.run_main('restart', 'unattended')[0], 0)
+                resumed = next(p for m, p in FakeRPC.calls if m == 'thread/resume')
+                self.assertEqual(resumed['sandbox'], expected)
+                self.assertEqual(wk.records()['unattended']['sandbox'], expected)
+                self.assertEqual('WARNING' in err.getvalue(), expected == 'workspace-write')
+
+    def test_restart_never_lowers_an_explicit_sandbox(self):
+        for number, options in enumerate((('--sandbox', 'danger-full-access'),
+                                          ('--auto', '--sandbox', 'danger-full-access')), 1):
+            with self.subTest(options=options):
+                name = f'ex-{number}'
+                # Even where the directory cannot be verified as an --auto worktree.
+                with patch.object(wk, 'create_auto_worktree', return_value=str(self.cwd.resolve())):
+                    self.run_main('new', 'ex', *options)
+                FakeRPC.calls = []
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(self.run_main('restart', name)[0], 0)
+                resumed = next(p for m, p in FakeRPC.calls if m == 'thread/resume')
+                self.assertEqual(resumed['sandbox'], 'danger-full-access')
+                self.assertNotIn('WARNING', err.getvalue())
+
+    def test_restart_fails_when_codex_keeps_the_previous_sandbox(self):
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                record = {'agent': 'codex', 'name': 'unattended', 'thread_id': 'thread-exact',
+                          'cwd': str(self.cwd), 'sandbox': 'danger-full-access', 'stopped': stopped}
+                wk.save(record)
+                FakeRPC.calls = []
+                FakeRPC.held_sandbox = 'danger-full-access'
+                with redirect_stderr(io.StringIO()), \
+                     self.assertRaisesRegex(ValueError, 'dangerFullAccess.*workspace-write'):
+                    self.run_main('restart', 'unattended')
+                self.assertEqual(wk.records()['unattended'], record)
+                # A session that was stopped is stopped again, not left running with full access.
+                self.assertEqual(FakeRPC.calls[-1][0] == 'thread/archive', stopped)
+                # Once the other client is gone, the same command works.
+                FakeRPC.held_sandbox = None
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(self.run_main('restart', 'unattended')[0], 0)
+                self.assertEqual(wk.records()['unattended']['sandbox'], 'workspace-write')
+
+    def test_restart_failure_stays_unverified_when_it_cannot_stop_the_thread_again(self):
+        record = {'agent': 'codex', 'name': 'unattended', 'thread_id': 'thread-exact',
+                  'cwd': str(self.cwd), 'sandbox': 'danger-full-access', 'stopped': True}
+        wk.save(record)
+        FakeRPC.held_sandbox = 'danger-full-access'
+        FakeRPC.fail = 'thread/archive'
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'RPC failure'):
+            self.run_main('restart', 'unattended')
+        self.assertEqual(wk.records()['unattended'], record)
+        self.assertIn('unattended', wk.unverified_names())
+
+    def test_resume_does_not_register_a_sandbox_codex_did_not_apply(self):
+        FakeRPC.held_sandbox = 'danger-full-access'
+        with self.assertRaisesRegex(ValueError, 'dangerFullAccess.*workspace-write'):
+            self.run_main('new', 'ex', '--resume', 'thread-exact')
+        self.assertEqual(wk.records(), {})
+        self.assertEqual(wk.unverified_names(), set())
+        self.assertFalse(any(m == 'thread/name/set' for m, _ in FakeRPC.calls))
 
     def test_explicit_claude_overrides_config(self):
         self.assertEqual(self.run_main('new', 'ex', '--agent', 'claude')[0], 75)
@@ -355,6 +528,25 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(output, 'QUEUED ex-1 thread=thread-exact message=message-1\n')
         queue.assert_called_once_with('thread-exact', 'hello')
         self.assertFalse(any(m == 'turn/start' for m, p in FakeRPC.calls))
+
+    def test_command_refuses_a_sandbox_wider_than_the_record(self):
+        self.create()
+        busy = [{'id': 'turn-1', 'status': 'inProgress', 'items': []}]
+        for turns in ([], busy):
+            for held, sent in (('danger-full-access', False), ('workspace-write', True), ('read-only', True)):
+                with self.subTest(busy=bool(turns), held=held), \
+                        patch.object(wk, 'queue_message', return_value='message-1') as queue:
+                    FakeRPC.calls = []
+                    FakeRPC.held_sandbox = held
+                    FakeRPC.thread['turns'] = turns
+                    if sent:
+                        self.run_main('cmd', 'ex-1', 'work', '--wait', '0')
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'message was not sent'):
+                            self.run_main('cmd', 'ex-1', 'work', '--wait', '0')
+                    started = 'turn/start' in [m for m, _ in FakeRPC.calls]
+                    self.assertEqual((started, queue.called), (sent and not turns, sent and bool(turns)))
+                    self.assertEqual(wk.records()['ex-1']['sandbox'], 'workspace-write')
 
     def test_command_no_queue_rejects_busy_without_sending(self):
         self.create()
@@ -409,6 +601,18 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(sum(m == 'thread/start' for m, p in FakeRPC.calls), 1)
         methods = [m for m, p in FakeRPC.calls]
         self.assertLess(methods.index('thread/unarchive'), methods.index('thread/resume'))
+
+    def test_record_changed_before_lock_is_not_acted_on(self):
+        self.create()
+        stale = wk.records()['ex-1']
+        self.run_main('kill', 'ex-1')
+        before = (wk.BASE / 'ex-1.json').read_bytes()
+        FakeRPC.calls.clear()
+        for command in (['cmd', 'ex-1', 'hello'], ['kill', 'ex-1']):
+            with self.assertRaisesRegex(ValueError, 'session changed'):
+                wk.operate(command[0], command[1:], dict(stale))
+        self.assertEqual(FakeRPC.calls, [])
+        self.assertEqual((wk.BASE / 'ex-1.json').read_bytes(), before)
 
     def test_status_json_codex_only(self):
         self.create()
@@ -537,7 +741,8 @@ class CodexTests(unittest.TestCase):
 
     def test_full_access_does_not_override_writable_roots(self):
         self.scratch_env()
-        self.run_main('new', 'ex', '--auto')
+        with patch.object(wk, 'create_auto_worktree', return_value=str(self.cwd)):
+            self.run_main('new', 'ex', '--auto')
         params = next(p for m, p in FakeRPC.calls if m == 'thread/start')
         self.assertNotIn('sandbox_workspace_write.writable_roots', params['config'])
         self.assertIn('shell_environment_policy.set.TMPDIR', params['config'])
@@ -692,6 +897,47 @@ class RPCLargeFrameTests(unittest.TestCase):
                     rpc = wk.RPC()
                     self.addCleanup(rpc.ws.close)
                     self.assertEqual(len(rpc.call('big', {})['blob']), len(big))
+                server.shutdown()
+
+    def test_connection_does_not_emit_deprecation_warning(self):
+        def handler(ws):
+            for raw in ws:
+                msg = json.loads(raw)
+                if 'id' in msg:
+                    ws.send(json.dumps({'id': msg['id'], 'result': {}}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = str(Path(tmp) / 's.sock')
+            with unix_serve(handler, sock) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                env = {'WK_CODEX_SOCKET': sock, 'WK_CODEX_BIN': '/usr/bin/true'}
+                with patch.dict(os.environ, env), warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always')
+                    with wk.RPC() as rpc:
+                        rpc.call('ping', {})
+                server.shutdown()
+        self.assertEqual([str(w.message) for w in caught if w.category is DeprecationWarning], [])
+
+    def test_connection_is_closed_when_initialize_fails(self):
+        closed = threading.Event()
+
+        def handler(ws):
+            msg = json.loads(ws.recv())
+            ws.send(json.dumps({'id': msg['id'], 'error': {'message': 'initialize refused'}}))
+            for _ in ws:
+                pass
+            closed.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = str(Path(tmp) / 's.sock')
+            with unix_serve(handler, sock) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                env = {'WK_CODEX_SOCKET': sock, 'WK_CODEX_BIN': '/usr/bin/true'}
+                with patch.dict(os.environ, env):
+                    # Keep the exception (and so the half-built RPC) alive: only an explicit close counts.
+                    with self.assertRaisesRegex(ValueError, 'initialize refused') as failure:
+                        wk.RPC()
+                    self.assertTrue(closed.wait(5), repr(failure.exception))
                 server.shutdown()
 
 

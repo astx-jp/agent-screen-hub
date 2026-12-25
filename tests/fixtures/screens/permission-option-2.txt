@@ -1,0 +1,24 @@
+
+⏺ 前回の実行は拒否されましたが、同じ依頼をもう一度いただいたので、touch
+  perm_test.txt を1回だけ実行します。ほかの操作はしません。
+
+⏺ Bash(touch perm_test.txt)
+  ⎿  Waiting…
+
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Create empty file perm_test.txt once
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch perm_test.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+   1. Yes
+ ❯ 2. Yes, and always allow access to
+      /work/example from this
+      project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ ctrl+x r to report unwanted prompt · esc to cancel
+──────────────────────────────────────────────────────────────────────── demo1 ─
+

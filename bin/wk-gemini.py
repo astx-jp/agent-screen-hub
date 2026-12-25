@@ -170,6 +170,10 @@ def gemini_bin():
     return shutil.which('gemini') or str(local)
 
 
+class ScreenLaunchError(ValueError):
+    """screen itself failed, so no Gemini process was started."""
+
+
 def launch(record, resume):
     name, cwd = record['name'], record['cwd']
     args = ['--skip-trust', '--resume' if resume else '--session-id', record['session_id']]
@@ -177,11 +181,14 @@ def launch(record, resume):
         args += ['--approval-mode', record['approval_mode']]
     child = record.get('wk_child', {})
     assignments = ' '.join(shlex_quote(k + '=' + v) for k, v in child.items())
-    cmdline = 'cd ' + shlex_quote(cwd) + ' && exec env -u WK_STATE_FILE -u WK_LAUNCH_ID -u WK_SPAWN_REQUEST_ID -u WK_SPAWN_CONTEXT_FILE -u WK_RESTART_NAME ' + assignments + ' ' + ' '.join(shlex_quote(x) for x in [gemini_bin(), *args])
+    git_unsets = ' '.join('-u ' + key for key in codex.auto_worktree_module().GIT_OVERRIDES) if record['approval_mode'] == 'yolo' else ''
+    cmdline = 'cd ' + shlex_quote(cwd) + ' && exec env -u WK_STATE_FILE -u WK_LAUNCH_ID -u WK_SPAWN_REQUEST_ID -u WK_SPAWN_CONTEXT_FILE -u WK_SPAWN_CHECKOUT_DONE -u WK_RESTART_NAME ' + git_unsets + ' ' + assignments + ' ' + ' '.join(shlex_quote(x) for x in [gemini_bin(), *args])
     result = subprocess.run([screen_bin(), '-U', '-dmS', window(name), 'bash', '-lc', cmdline],
                             capture_output=True, text=True, env=screen_env())
     if result.returncode:
-        raise ValueError(f'screen launch failed: {result.stderr.strip()}')
+        if alive(name):
+            raise ValueError(f'screen launch failed: {result.stderr.strip()}')
+        raise ScreenLaunchError(f'screen launch failed: {result.stderr.strip()}')
     timeout = float(os.environ.get('WK_GEMINI_LAUNCH_TIMEOUT', '60'))
     if not wait_ready(name, timeout):
         diagnostics = ''
@@ -330,9 +337,14 @@ def start(args):
         'WK_PROJECTS_BASE', str(Path.home() / 'workspace/GitHub'))) / a.name)).expanduser().resolve())
     if not Path(cwd).is_dir():
         raise ValueError(f'directory does not exist: {cwd}')
+    if a.auto:
+        if a.resume:
+            raise ValueError('--auto cannot start a resumed session in a fresh worktree; use sc restart for an existing session')
     if a.resume:
         uuid.UUID(a.resume)
-    with lock('allocation'), codex.shared_lock(a.name, base=True), contextlib.ExitStack() as locks:
+    with contextlib.ExitStack() as allocation, contextlib.ExitStack() as locks:
+        allocation.enter_context(lock('allocation'))
+        locks.enter_context(codex.shared_lock(a.name, base=True))
         existing = records()
         sid_dir = Path.home() / '.local/share/wk-spawn/sid'
         def taken():
@@ -345,9 +357,14 @@ def start(args):
             raise ValueError(f'{name} is already registered; use sc restart or choose another name')
         if a.resume and any(r['session_id'] == a.resume for r in existing.values()):
             raise ValueError('resume ID is already bound; use sc restart for its registered name')
-        record = {'agent': 'gemini', 'name': name, 'session_id': a.resume or str(uuid.uuid4()),
-                  'cwd': cwd, 'project_name': a.name, 'approval_mode': 'yolo' if a.auto else 'default', 'stopped': False}
-        with codex.Admission(name, 'gemini') as admission:
+        with codex.Admission(name, 'gemini') as admission, codex.UnusedCheckout(
+                admission, ScreenLaunchError, name, cwd) as checkout:
+            if a.auto:
+                # As in the Codex adapter: the name stays reserved without this lock.
+                allocation.close()
+                cwd = checkout.create(cwd)
+            record = {'agent': 'gemini', 'name': name, 'session_id': a.resume or str(uuid.uuid4()),
+                      'cwd': cwd, 'project_name': a.name, 'approval_mode': 'yolo' if a.auto else 'default', 'stopped': False}
             record['wk_child'] = admission.child
             admission.attempted = True
             launch(record, resume=bool(a.resume))
@@ -452,6 +469,10 @@ def operate(command, args, record):
                 if codex.project(project_name)[2]:
                     print(f'WARNING {name}: Gemini ignores projects.conf config_dir; using the recorded account', file=sys.stderr)
                     break
+            if record['approval_mode'] == 'yolo' and not codex.dedicated_auto_worktree(record['cwd']):
+                print(f'WARNING {name}: not verified as a dedicated --auto worktree; '
+                      'restarting with the default approval mode', file=sys.stderr)
+                record['approval_mode'] = 'default'
             with codex.Admission(name, 'gemini', restart=True) as admission:
                 record['wk_child'] = admission.child
                 admission.attempted = True

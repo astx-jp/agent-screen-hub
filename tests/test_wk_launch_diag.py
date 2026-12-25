@@ -43,7 +43,7 @@ class LaunchDiagBase(unittest.TestCase):
         self.launch_root = self.spawn / "launch"
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("WK_", "CLAUDE_"))
-                    and key not in ("BASH_ENV", "SCREENDIR")}
+                    and key not in ("BASH_ENV", "SCREENDIR", "SC_CONF_FILE")}
         # WK_* を上で落とすため run-all.sh の WK_SCRATCH_CLEANUP=0 も明示し直す。wk new が
         # 切り離して起動する scratch 掃除が、後片付け中の一時 HOME へ書き込む競合を避ける。
         self.env.update(HOME=str(self.home), WK_SKIP_CODEX="1", WK_SCRATCH_CLEANUP="0",

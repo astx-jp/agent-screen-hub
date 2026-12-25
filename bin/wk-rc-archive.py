@@ -166,18 +166,34 @@ def _cached(key: str, fn, fresh: bool):
     return val
 
 
+_PROBE_ERR: dict = {}  # "screen -ls"/"ps" -> 直近の取得失敗の内容(取得できたら消す)
+
+
+def _probe_exit(res, detail: str) -> str:
+    first = next((ln.strip() for ln in detail.splitlines() if ln.strip()), "")
+    return f"exit {res.returncode}" + (f" {scrub(first)[:80]}" if first else " 出力なし")
+
+
 def _screen_out() -> str | None:
     screen = os.environ.get("WK_SCREEN") or "screen"
-    try:
-        res = subprocess.run([screen, "-ls"], capture_output=True, text=True, errors="replace",
-                             stdin=subprocess.DEVNULL, timeout=probe_timeout(10))
-    except (OSError, subprocess.SubprocessError):
-        return None
-    # 終了コードは当てにならない(no sockets で 1 を返す版がある)。出力が「No Sockets found」か
-    # 解釈できるセッション一覧の時だけ有効とみなし、権限エラー等は unknown にする。
-    out = res.stdout
-    if "No Sockets found" in out or _SCREEN_LINE.search(out):
-        return out
+    # ps と同じく、一時的な失敗は 1 回だけ取り直す(タイムアウトは待ち時間が倍になるので取り直さない)。
+    for _ in range(2):
+        try:
+            res = subprocess.run([screen, "-ls"], capture_output=True, text=True, errors="replace",
+                                 stdin=subprocess.DEVNULL, timeout=probe_timeout(10))
+        except subprocess.TimeoutExpired as e:
+            _PROBE_ERR["screen -ls"] = f"timeout {e.timeout:.1f}s"
+            return None
+        except (OSError, subprocess.SubprocessError) as e:
+            _PROBE_ERR["screen -ls"] = type(e).__name__
+            continue
+        # 終了コードは当てにならない(no sockets で 1 を返す版がある)。出力が「No Sockets found」か
+        # 解釈できるセッション一覧の時だけ有効とみなし、権限エラー等は unknown にする。
+        out = res.stdout
+        if "No Sockets found" in out or _SCREEN_LINE.search(out):
+            _PROBE_ERR.pop("screen -ls", None)
+            return out
+        _PROBE_ERR["screen -ls"] = _probe_exit(res, res.stderr + "\n" + out)
     return None
 
 
@@ -189,12 +205,17 @@ def _ps_out() -> str | None:
         try:
             res = subprocess.run([ps, "-axo", "pid=,command="], capture_output=True, text=True,
                                  errors="replace", stdin=subprocess.DEVNULL, timeout=probe_timeout(10))
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
+            _PROBE_ERR["ps"] = f"timeout {e.timeout:.1f}s"
             return None
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as e:
+            _PROBE_ERR["ps"] = type(e).__name__
             continue
         if res.returncode == 0 and res.stdout.strip():
+            _PROBE_ERR.pop("ps", None)
             return res.stdout
+        # stdout は他プロセスの引数を含むので理由に載せない
+        _PROBE_ERR["ps"] = _probe_exit(res, res.stderr)
     return None
 
 
@@ -408,6 +429,9 @@ def write_archived_record(name: str, cse: str) -> None:
         pass
 
 
+UNKNOWN = "liveness unknown"
+
+
 def liveness_block(name: str, sid: str, fresh: bool) -> str:
     """生存しているか判定できない/生存している時は SKIP 理由、問題なければ ''。"""
     sc = screen_alive(name, fresh)
@@ -421,7 +445,7 @@ def liveness_block(name: str, sid: str, fresh: bool) -> str:
         if sc is True:
             return "screen が生存"
     if sc is None or cl is None:
-        return "liveness unknown"
+        return f"{UNKNOWN}({'; '.join(f'{k}: {v}' for k, v in _PROBE_ERR.items())})"
     if cl == "name":
         return "orphan: sc orphans で確認(screen 無しで claude が生存)"
     if cl == "sid":
@@ -487,8 +511,9 @@ def judge_local(name: str, wait: float, sweep: bool) -> tuple[str, str, list, di
 
 def recheck(name: str, ctx: dict) -> str:
     """POST 直前に、キャッシュを使わず生存と state を判定し直す。変化していたら理由を返す。"""
-    if liveness_block(name, ctx["sid"], True):
-        return "直前に再起動を検出"
+    reason = liveness_block(name, ctx["sid"], True)
+    if reason:
+        return reason if reason.startswith(UNKNOWN) else "直前に再起動を検出"
     st, s = read_state(ctx["state_file"])
     if st != "ok":
         return "直前に再起動を検出(state unreadable)"
@@ -663,6 +688,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             cand = len(results) - cnt["SKIP"]
             print(f"rc-archive: candidates={cand} archived={cnt['ARCHIVED']} already={cnt['ALREADY']} "
                   f"skipped={cnt['SKIP']} errors={cnt['ERROR']}" + (f" would-archive={cnt['WOULD-ARCHIVE']}" if not args.apply else ""))
+    if sweep:  # 掃除では SKIP 行を隠すので、判定できずに見送った分は候補なしと区別できるように知らせる
+        unknown = [r[r.index(UNKNOWN):] for _, _, r in results if UNKNOWN in r]
+        if unknown:
+            print(f"rc-archive: 生存を判定できず {len(unknown)} 件を見送り: {unknown[0]}", file=sys.stderr)
     return 1 if any(a == "ERROR" for a, _, _ in results) else 0
 
 

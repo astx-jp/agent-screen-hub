@@ -16,6 +16,12 @@
 # 状態JSONの保存先(既定: ~/.local/share/wk-spawn/status)。
 # export WK_STATE_DIR="$HOME/.local/share/wk-spawn/status"
 
+# 待ちと `sc run` 完了の通知。既定は無効。有効にする時は1、止める時は0を書く。
+# 待ちの通知は名前付きの Claude のセッションだけが対象(Codex/agy/Gemini は対象外)。
+# 完了の通知は全エージェントが対象。
+# Notify on waits (named Claude sessions only) and completed `sc run` jobs (every agent).
+# export WK_NOTIFY_EVENTS=1
+
 
 # Nesting and concurrent children (0 disables each limit).
 # export SC_MAX_DEPTH=3

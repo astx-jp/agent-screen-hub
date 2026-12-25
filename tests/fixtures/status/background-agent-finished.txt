@@ -2,6 +2,6 @@
 ◯ researcher  Reading example_function in example_module… 10m 43s · ↓ 43.7k tokens
 Agent "researcher" finished
 ──────────────────────────────────────────────────────────────────────────────
-❯
+❯ 
 ──────────────────────────────────────────────────────────────────────────────
   ⏵⏵ auto mode on · ← for agents                                      /rc

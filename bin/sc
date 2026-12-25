@@ -7,18 +7,25 @@
 #
 # Usage:
 #   sc setup [--load-agent]  初期設定と plist 生成。登録は --load-agent 指定時のみ
-#   sc run <claude|codex|gemini|agy> (--prompt-file F|-) [--dir D] [--schema F] [--timeout N] [--model M] [--auto] [--detach]
+#   sc run <claude|codex|gemini|agy> (--prompt-file F|-) [--dir D] [--schema F] [--timeout N] [--model M] [--auto] [--detach] [--verify CMD] [--fix-rounds 0..2]
+#     --auto=無人実行。下の sc new --auto と同じく、--dir のリポジトリの隣に作る新しい worktree で動く。
+#       変更もコミットも無い worktree は終了時に消える。詳しくは sc run --help
+#     --verify tests/verify.sh --verify-baseline FILE --verify-base COMMIT [--verify-fix ID ...]
 #   sc result <id...> [--wait N]  実行結果を JSON 配列で取得
 #   sc scan [--apply]    $WK_PROJECTS_BASE直下の未登録dirを表示(--apply時のみprojects.confへ追記)
 #   sc archive [--apply [--no-summary] [--force] <name> [name...]|--list|--show <name>]  非活動セッションの要約保存・終了・記録閲覧
 #                         WK_ARCHIVE_IDLE_DAYS(既定7)=idle判定日数、
 #                         WK_ARCHIVE_EXCLUDE="name1,name2"=自動idle掃除から常に除外する論理名
 #                         (name...を明示指定した --apply には適用されない)
-#   sc new <name> [--agent claude|codex|gemini|agy] [--auto] [--continue|-c] [--resume|-r <id>] [--fork] [--teleport <cloud-session-id>] [--replace-sid] [--model <name>] [dir]
+#   sc new <name> [--agent claude|codex|gemini|agy] [--continue|-c] [--resume|-r <id>] [--fork] [--teleport <cloud-session-id>] [--replace-sid] [--model <name>] [dir]
 #                         base名は <name>-N を自動採番。信頼済み dir(既定: cwd)で
 #                         detached に claude --remote-control を起動し、cwd確認済みPIDを返す
 #                         --continue=直近会話を継続 / --resume <id>=ID指定で復元 / --fork=復元しつつ新ID分岐
 #                         --teleport <id>=クラウドセッションの会話とブランチをこのdirへ引き取る(通常は sc cloud pull から呼ぶ)
+#   sc new <name> [--agent claude|codex|gemini|agy] --auto [--model <name>] [dir]
+#                         無人実行(権限確認を省く)。dir を含む Git リポジトリの隣に HEAD から新しい worktree
+#                         <repo>-wk-auto-<ID> を作り、そこで起動する。未コミット・未追跡のファイルは入らない。
+#                         worktree は残る。--continue/--resume/--teleport/--add-dir とは併用不可
 #   sc cloud ls [--json]  クラウドセッション台帳(名前→ID/URL)を読み取り専用で一覧
 #   sc cloud new <name> [--dir D] <task...>   クラウドセッションを起動し、名前で台帳に記録
 #   sc cloud send <name> <message...>         既存クラウドセッションへ追送
@@ -80,9 +87,8 @@
 #   sc capture <name> [--history]
 #                         visible画面を出力。--historyは30分ごとの全文フェイルセーフ用。
 #   sc select <name> <option番号>
-#                         選択ダイアログ(footer "Enter to select · ↑/↓ to navigate")を
-#                         矢印キー+Enterで回答する。sc cmd の busy 判定はこの種のダイアログを
-#                         誤検知するため専用コマンドに分離(2026-08-23)
+#                         開いている番号付きの選択ダイアログ1つに、矢印キー+Enterで回答する。
+#                         入力欄に未送信の文があるとキーが届かないため、何も送らず失敗する
 #   sc sessions <name> [dir] [--all] [--history]
 #                         current bindingの一覧を表示。--historyで同名の過去bindingも含める。
 #   sc url <name>         待受URL(claude.ai/code...)を拾って表示
@@ -143,7 +149,7 @@ SCREEN=$(wk_find_screen) || { echo "sc: screen binary not found" >&2; exit 1; }
 CLEAN="env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ID \
 -u CLAUDE_CODE_SESSION_ACCESS_TOKEN -u CLAUDE_CODE_ENVIRONMENT_KIND -u CLAUDE_CODE_USE_CCR_V2 \
 -u CLAUDE_CODE_POST_FOR_SESSION_INGRESS_V2 -u CLAUDE_CODE_WORKER_EPOCH -u CLAUDE_CODE_EXECPATH \
--u CLAUDE_CODE_TMPDIR -u WK_SCRATCH -u WK_PARENT_SESSION_ID -u WK_SPAWN_REQUEST_ID -u WK_SPAWN_CONTEXT_FILE -u WK_RESTART_NAME"
+-u CLAUDE_CODE_TMPDIR -u WK_SCRATCH -u WK_PARENT_SESSION_ID -u WK_SPAWN_REQUEST_ID -u WK_SPAWN_CONTEXT_FILE -u WK_SPAWN_CHECKOUT_DONE -u WK_RESTART_NAME"
 
 sess() { echo "${PFX}$1"; } # 新規作成用。既存セッションの解決には wk_resolve_session を使う。
 
@@ -294,6 +300,7 @@ wk_dir_matches_allowed() { # $1=絶対パス $2=カンマ区切りglob -> 0(一�
 # 書式(1行1エントリ、"|"区切り3フィールド): marker_regex|response|description
 #   marker_regex : hardcopyにこれが含まれていれば当該ダイアログと判定(grep -aE)
 #   response     : "ENTER"=Enterのみ送信。数字なら数字キーを送ってから0.3秒後にEnter。
+#                  TRUST_YES=フォルダの信頼の確認専用(wk_answer_trust_dialog)。文言だけでなく画面の形も確かめる。
 #   description  : ログ表示用の説明
 # 新しい既知ダイアログはここに1行足すだけで対応できる(拡張ポイント)。ただし
 # 「コマンド・ファイル内容次第で正解が変わる」ダイアログは絶対にここへ追加しないこと。
@@ -308,10 +315,12 @@ wk_dir_matches_allowed() { # $1=絶対パス $2=カンマ区切りglob -> 0(一�
 # folder"から"No, exit"へ変化していた(claude CLI 2.1.259)。ENTER直押しだと"No, exit"を
 # 確定してclaudeが即終了 → screenごと消滅 → wk-spawnerがnot-alive判定、という形で
 # 未信頼(初回)ディレクトリへのspawnが全滅する実害が発生(example-blog/verchk-1で再現)。
+# 2.1.358 では質問文が「Trust this folder?」に変わった(実機確認)。
 # response=TRUST_YES はカーソル位置をhardcopyで見てから"Yes"側へ移動するため、既定が
 # 将来また反転しても両対応。
 WK_KNOWN_DIALOGS=(
   'Is this a project you created or one you trust\?|TRUST_YES|folder trust dialog(初回起動時。既定カーソル位置に関わらず"Yes, I trust this folder"を選ぶ。2026-09-04修正)'
+  'Trust this folder\?|TRUST_YES|folder trust dialog(同上。Claude Code 2.1.358 の文言)'
   'Teach auto mode about your environment\?|2|auto-mode onboarding dialog(タスク完了直後などに出うる。既定は"1. Yes"だが、wkは無人運用が前提のため設定変更を避け"2. Not now"を選ぶ。2026-08-25実機確認済み)'
   # TODO(未確認・実機調査待ち): --resume で長い会話を復元した際に compact を促される
   # ケースがあるか。2026-08-25時点、小さな会話でのresumeでは何も出ないことのみ確認済み
@@ -336,8 +345,31 @@ WK_KNOWN_DIALOGS=(
 # 今後も増える前提にする。単一文言ではなく、カーソル付きoption、兄弟option、操作footerを
 # 同じcurrent viewport内で突き合わせる。checkbox + Submitも含む正本はwk-status.py。
 
-wk_check_known_dialog() { # $1=exact screen id -> 0:説明を出力 / 1:無し / 2:観測失敗
-  local S="$1" CAP entry pattern response desc matched=""
+# 信頼の確認の文言は会話にも出る。確認の画面そのものだと wk-status.py が見分けた時だけ答え、
+# "Yes, I trust this folder" へ移ったことを画面で確かめてから Enter を押す。
+wk_answer_trust_dialog() { # $1=exact screen id $2=hardcopy path $3=observe|respond -> 0:信頼の確認(respondなら答えた) / 1:違う / 2:答えられない
+  local state
+  state=$(python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$2" --tui-trust) || return 2
+  [ "$state" != NONE ] || return 1
+  [ "$3" != observe ] || return 0
+  if [ "$state" != YES ]; then
+    if [ "$state" = UP ]; then "$SCREEN" -S "$1" -p 0 -X stuff $'\033[A'; else "$SCREEN" -S "$1" -p 0 -X stuff $'\033[B'; fi
+    # 描き直しが遅れることがある。矢印は送り直さず、Yes に移るまで画面だけを読み直す。
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 0.3
+      : > "$2"  # 前回の画面を今の画面として読まない
+      "$SCREEN" -S "$1" -p 0 -X redisplay >/dev/null 2>&1
+      "$SCREEN" -S "$1" -p 0 -X hardcopy "$2" >/dev/null 2>&1 || continue
+      state=$(python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$2" --tui-trust) || return 2
+      [ "$state" != YES ] || break
+    done
+    [ "$state" = YES ] || return 2
+  fi
+  "$SCREEN" -S "$1" -p 0 -X stuff "$(printf '\r')"
+}
+
+wk_check_known_dialog() { # $1=exact screen id [$2=observe(キーを送らず検知だけ)] -> 0:説明を出力 / 1:無し / 2:観測失敗
+  local S="$1" mode="${2:-respond}" CAP entry pattern response desc matched=""
   CAP=$(wk_mktemp wk-dialog) || return 2
   "$SCREEN" -S "$S" -p 0 -X redisplay 2>/dev/null
   # 状態判定にscrollback(-h)を混ぜない。解決済みの古いダイアログへ誤反応するため。
@@ -348,20 +380,20 @@ wk_check_known_dialog() { # $1=exact screen id -> 0:説明を出力 / 1:無し /
   for entry in "${WK_KNOWN_DIALOGS[@]}"; do
     IFS='|' read -r pattern response desc <<<"$entry"
     if LC_ALL=C grep -aqE "$pattern" "$CAP"; then
+      if [ "$response" = TRUST_YES ]; then
+        wk_answer_trust_dialog "$S" "$CAP" "$mode"
+        case $? in
+          0) matched="$desc"; break ;;
+          1) continue ;;
+          *) rm -f "$CAP"; return 2 ;;
+        esac
+      fi
       matched="$desc"
+      [ "$mode" != observe ] || break
       case "$response" in
         ENTER) "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\r')" ;;
         [0-9]*) "$SCREEN" -S "$S" -p 0 -X stuff "$response"; sleep 0.3
                 "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\r')" ;;
-        TRUST_YES)
-          # 既定カーソルが"Yes"/"No"どちらでも安全に"Yes, I trust this folder"を選ぶ。
-          if LC_ALL=C grep -aqE '❯[[:space:]]*Yes, I trust this folder' "$CAP"; then
-            "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\r')"
-          else
-            "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\033[B')"; sleep 0.3
-            "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\r')"
-          fi
-          ;;
       esac
       break
     fi
@@ -563,16 +595,32 @@ wk_send_exit() { # $1=exact screen id (例 "12345.wk-foo")
     [ "$state" = idle ] && wk_agy_stuff "$1" /quit
     return
   fi
-  local S="$1" f
-  f=$(wk_mktemp wk-paste) || return 2
-  printf '%s' '/exit' > "$f"
-  "$SCREEN" -S "$S" -p 0 -X readreg p "$f"
-  "$SCREEN" -S "$S" -p 0 -X paste p
-  sleep 0.6
-  "$SCREEN" -S "$S" -p 0 -X stuff "$(printf \\r)"
-  rm -f "$f"
+  # ダイアログへ /exit と Enter を送ると、選ばれている選択肢(許可ダイアログなら 1. Yes)を確定する。
+  # キーが入力欄に入ると確かめられない時は何も送らない。呼び出し元の hard kill が答えずに終了させ、
+  # 会話は中断した所から再開できる(2026-12-25、2.1.358 で確認)。
+  local S="$1" f cap rc=1
+  cap=$(wk_mktemp wk-exit-cap) || return 2
+  f=$(wk_mktemp wk-paste) || { rm -f "$cap"; return 2; }
+  if [ "$(wk_key_focus "$S" "$cap")" = composer ]; then
+    printf '%s' '/exit' > "$f"
+    "$SCREEN" -S "$S" -p 0 -X readreg p "$f"
+    "$SCREEN" -S "$S" -p 0 -X paste p
+    sleep 0.6
+    wk_cmd_submit "$S" "$cap" && rc=0
+  elif wk_session_alive "$S"; then
+    echo "NOTE: 選択ダイアログが開いているか、画面を読めないため、/exit を送りません（ダイアログには答えません） -> $S" >&2
+  fi
+  rm -f "$f" "$cap"
+  return "$rc"
 }
-wk_session_alive() { "$SCREEN" -ls 2>/dev/null | grep -qE "[[:space:]]${1}[[:space:]]"; } # $1=exact screen id
+wk_session_alive() { # $1=exact screen id
+  local listing
+  listing=$("$SCREEN" -ls 2>/dev/null)
+  grep -qE "[[:space:]]${1}[[:space:]]" <<< "$listing" && return 0
+  # 一覧自体を取れなかった時(screen -ls の失敗)は「消滅」と読まず、screen サーバの pid で確かめる。
+  case "$listing" in *Socket*|*"screen on"*|*"screens on"*) return 1 ;; esac
+  wk_pid_alive "${1%%.*}"
+}
 # 画面観測(hardcopy等)に失敗した時、それが本当の観測エラーなのか、screenセッション自体が
 # 消滅した(/exit成功等による正常終了)ための失敗なのかを切り分ける。
 # 戻り値: 0=セッションは既に消滅(情報メッセージを出力済み。REFUSEDにしないこと) /
@@ -587,24 +635,36 @@ wk_report_if_session_ended() { # $1=exact screen id
 # /exit もメッセージも処理されない。'0'(dismiss) だけを送る。'1'/'2'(外部送信を含む)は
 # 絶対に送らない。続けて出る「Turn off Claude-drafted feedback?」はユーザー判断により既定で '0'(機能を無効化)
 # で閉じ、WK_FEEDBACK_KEEP=1 の時だけ Esc(機能は残す)で閉じる。
+# パネルの文言は会話本文にも現れうる。その時の '0' は入力欄に入るので、送った後に入力欄を
+# 見て、'0' が入っていれば1文字だけ消して打ち切る(残すと "0/exit" になり終了できない)。
 wk_dismiss_feedback_drafts() { # $1=exact screen id -> 処理した回数を出力した1行で報告(0回なら無出力)
-  local S="$1" max="${WK_FEEDBACK_DISMISS_MAX:-10}" n=0 cap
+  local S="$1" max="${WK_FEEDBACK_DISMISS_MAX:-10}" n=0 cap key before after
   cap=$(wk_mktemp wk-fbcap) || return 0
   while [ "$n" -lt "$max" ]; do
     "$SCREEN" -S "$S" -p 0 -X redisplay 2>/dev/null
     "$SCREEN" -S "$S" -p 0 -X hardcopy "$cap" 2>/dev/null || break
     if grep -q 'Turn off Claude-drafted feedback' "$cap"; then
-      if [ "${WK_FEEDBACK_KEEP:-0}" = 1 ]; then
-        "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\033')"
-      else
-        "$SCREEN" -S "$S" -p 0 -X stuff 0
-      fi
+      key=0
+      [ "${WK_FEEDBACK_KEEP:-0}" != 1 ] || key=$'\033'
     elif grep -q '0 to dismiss' "$cap" && grep -qE 'to review|to send' "$cap"; then
-      "$SCREEN" -S "$S" -p 0 -X stuff 0
+      key=0
     else
       break
     fi
-    n=$((n+1)); sleep 0.5
+    before=$(python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$cap" --tui-input-preview 2>/dev/null) || before=""
+    "$SCREEN" -S "$S" -p 0 -X stuff "$key"
+    sleep 0.5
+    if [ "$key" = 0 ]; then
+      "$SCREEN" -S "$S" -p 0 -X redisplay 2>/dev/null
+      "$SCREEN" -S "$S" -p 0 -X hardcopy "$cap" 2>/dev/null || { n=$((n+1)); break; }
+      after=$(python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$cap" --tui-input-preview 2>/dev/null) || after=""
+      if [ "$after" = 0 ] || [ "$after" = "${before}0" ]; then
+        "$SCREEN" -S "$S" -p 0 -X stuff $'\177'
+        sleep 0.3
+        break
+      fi
+    fi
+    n=$((n+1))
   done
   rm -f "$cap"
   [ "$n" -gt 0 ] && echo "feedback下書きダイアログを ${n} 回処理しました(dismiss のみ・送信なし): $S"
@@ -640,8 +700,17 @@ wk_soft_kill() { # $1=exact screen id, $2=timeout秒(既定12) -> 0:消滅確認
 # 切断表示(code 4090)等で画面が崩れ soft kill が効かなかった claude が SIGHUP を無視して
 # ppid=1 の孤児として生き残る事故があった(agent-wk-2_draft-bug)。
 # 子孫 pid(ps の ppid 連鎖。screen server pid 配下)を awk で列挙する。
-wk_descendant_pids() { # $1=root pid -> 子孫 pid を1行1件(root自身は含まない)
-  ps -axo pid=,ppid= 2>/dev/null | awk -v root="$1" '
+# ps の失敗を「該当なし」と取り違えないよう、一覧の取得に失敗したら1回だけ取り直し、それでも駄目なら 1 を返す。
+wk_ps_all() { # $1=ps -o の列指定
+  local out _
+  for _ in 1 2; do
+    out=$(ps -axo "$1" 2>/dev/null) && [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+  done
+  return 1
+}
+wk_descendant_pids() { # $1=root pid -> 子孫 pid を1行1件(root自身は含まない)。ps 失敗は 1
+  local list; list=$(wk_ps_all pid=,ppid=) || return 1
+  printf '%s\n' "$list" | awk -v root="$1" '
     { par[$1] = $2 }
     END {
       n = 0; seen[root] = 1; queue[n++] = root
@@ -652,8 +721,9 @@ wk_descendant_pids() { # $1=root pid -> 子孫 pid を1行1件(root自身は含�
 }
 # `--name <name>` を引数トークンとして完全一致で持つ remote-control の pid。部分一致では
 # foo-1 が foo-10 を巻き込むため、grep/pgrep の部分一致ではなくトークン比較にする。
-wk_name_pids() { # $1=論理名(prefixなし)
-  ps -axo pid=,command= 2>/dev/null | LC_ALL=C awk -v n="$1" -v self="$$" '
+wk_name_pids() { # $1=論理名(prefixなし)。ps 失敗は 1
+  local list; list=$(wk_ps_all pid=,command=) || return 1
+  printf '%s\n' "$list" | LC_ALL=C awk -v n="$1" -v self="$$" '
     $1 != self && index($0, "remote-control") {
       for (i = 2; i < NF; i++) if ($i == "--name" && $(i+1) == n) { print $1; break }
     }'
@@ -662,17 +732,20 @@ wk_pid_alive() { # zombie(Z)は終了扱い
   local st
   kill -0 "$1" 2>/dev/null || return 1
   st=$(ps -p "$1" -o stat= 2>/dev/null | tr -d ' ')
-  [ -n "$st" ] && [ "${st#Z}" = "$st" ]
+  # 空なら、直前に終了したか ps の失敗。まだ signal が届く相手は生存とみなす。
+  [ -n "$st" ] || { kill -0 "$1" 2>/dev/null; return; }
+  [ "${st#Z}" = "$st" ]
 }
 wk_alive_pids() { # stdin/引数の pid のうち生存中のもの
   local p; for p in "$@"; do wk_pid_alive "$p" && echo "$p"; done
 }
-wk_hard_kill() { # $1=exact screen id -> 0:screen/子孫/--name 残存なし 1:残存あり(理由はstderr)
-  local S="$1" spid logical name pids left="" p i quit_ok=0
+wk_hard_kill() { # $1=exact screen id -> 0:screen/子孫/--name 残存なし 1:残存ありか確認不能(理由はstderr)
+  local S="$1" spid logical name pids left="" p i quit_ok=0 ps_failed=0
   spid="${S%%.*}"; logical="${S#*.}"
   name="${logical#"$PFX"}"; [ "$name" = "$logical" ] && name="${logical#"$LEGACY_PFX"}"
   # screen を落とす前に子孫を確定する(落とすと ppid=1 になり辿れなくなる)。
-  pids=$(wk_descendant_pids "$spid" | tr '\n' ' ')
+  pids=$(wk_descendant_pids "$spid") || ps_failed=1
+  pids=${pids//$'\n'/ }
   "$SCREEN" -S "$S" -X quit 2>/dev/null && quit_ok=1
   if [ "$quit_ok" = 1 ]; then echo "hard-killed $S"; else echo "no such session"; fi
   # shellcheck disable=SC2086
@@ -704,21 +777,34 @@ wk_hard_kill() { # $1=exact screen id -> 0:screen/子孫/--name 残存なし 1:�
   for ((i = 0; i < 10; i++)); do wk_pid_alive "$spid" || break; sleep 0.2; done
   left=$(wk_alive_pids $pids "$spid" | tr '\n' ' ')
   local named=""
-  [ -n "$name" ] && named=$(wk_name_pids "$name" | tr '\n' ' ')
+  if [ -n "$name" ]; then
+    named=$(wk_name_pids "$name") || ps_failed=1
+    named=${named//$'\n'/ }
+  fi
   if [ -n "${left// /}" ] || [ -n "${named// /}" ]; then
     echo "sc: hard kill 後も残存あり: $S pid=[${left}] remote-control --name $name pid=[${named}] (手動確認が必要)" >&2
+    return 1
+  fi
+  if [ "$ps_failed" = 1 ]; then
+    echo "sc: ps に失敗し、hard kill 後の残存を確認できません: $S (手動確認が必要)" >&2
     return 1
   fi
   return 0
 }
 
 # Claude Code の入力欄を hardcopy から保守的に判定する。結果は次のいずれか:
-#   EMPTY: 空 / MATCH: 送信本文と一致 / NEAR: 表示範囲内の本文が送信本文の一部 / OTHER /
+#   EMPTY: 空 / MATCH: 送信本文と一致 / NEAR: 表示範囲内の本文が送信本文の一部
+#   (WK_OWN_PASTE に控えた自分の折りたたみ表示を含む) / OTHER /
+#   選択ダイアログが答えを待っている時は、DIALOG: 入力欄は隠れている(空の時だけ隠れる) /
+#   DIALOG_MATCH: ダイアログの下の入力欄に送信本文か WK_OWN_PASTE がそのまま残っている / DIALOG_OTHER: 別の文がある /
 #   ENDED: screenセッション自体が消滅済み(/exit等による正常終了の可能性が高い) / UNKNOWN
 # UNKNOWN は入力欄を確実に特定できなかった状態なので、注入・削除とも行わない。ENDEDは
 # UNKNOWNと違い「入力欄が不明」ではなく「セッションごと無くなった」ことが確定した状態
 # (2026-10-02: /exit成功直後にこれをUNKNOWN止まりで返していたため、呼び出し元が
 # 「未送信扱い」と誤報告していた実害を受けて区別を追加)。
+# WK_PASTE_RECORD=1 の時だけ、控えの候補を "COLLAPSED <入力欄の表示全体>" で返す。
+# 入力欄とダイアログの見分けは、sc select や clear-draft と同じ wk-status.py の1か所で行う。
+WK_OWN_PASTE=""  # 貼り付けた直後に見えた、折りたたみを含む入力欄の表示全体(wk_cmd_record_paste)
 wk_cmd_input_state() { # $1=exact screen id $2=hardcopy path $3=期待本文(optional)
   local S="$1" cap="$2" expected="${3:-}"
   "$SCREEN" -S "$S" -p 0 -X redisplay 2>/dev/null
@@ -726,72 +812,47 @@ wk_cmd_input_state() { # $1=exact screen id $2=hardcopy path $3=期待本文(opt
     if wk_session_alive "$S"; then echo UNKNOWN; else echo ENDED; fi
     return
   }
-  WK_EXPECTED_INPUT="$expected" python3 - "$cap" <<'PY'
-import os, re, sys
+  WK_EXPECTED_INPUT="$expected" WK_OWN_PASTE="${WK_OWN_PASTE:-}" WK_PASTE_RECORD="${WK_PASTE_RECORD:-}" \
+    python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$cap" --tui-input-compare || echo UNKNOWN
+}
 
-try:
-    lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
-except OSError:
-    print("UNKNOWN")
-    sys.exit()
+# 空と確かめた入力欄へ貼り付けた直後に呼び、折りたたみ(番号と行数)と見えている文を合わせた入力欄の表示全体を控える。
+# 以後はこれと同じ表示だけを自分の本文とみなす。控えが無ければ再送も消去もしない。
+wk_cmd_record_paste() { # $1=exact screen id $2=hardcopy path $3=送信本文
+  local state
+  WK_OWN_PASTE=""
+  for _ in 1 2 3 4 5; do
+    state=$(WK_PASTE_RECORD=1 wk_cmd_input_state "$1" "$2" "$3")
+    case "$state" in
+      EMPTY) sleep 0.2 ;;  # まだ描画されていない
+      "COLLAPSED "*) WK_OWN_PASTE=${state#COLLAPSED }; return 0 ;;
+      *) return 0 ;;
+    esac
+  done
+}
 
-ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-lines = [ansi.sub("", line).replace("\u00a0", " ").rstrip("\r") for line in lines]
+# 次のキーを受け取る所を、描き直しの途中なら少し待って読む。
+wk_key_focus() { # $1=exact screen id $2=hardcopy path -> composer|dialog|unknown
+  local focus=unknown
+  for _ in 1 2 3 4 5; do
+    : > "$2"  # 前回の画面を今の画面として読まない
+    "$SCREEN" -S "$1" -p 0 -X redisplay >/dev/null 2>&1
+    "$SCREEN" -S "$1" -p 0 -X hardcopy "$2" >/dev/null 2>&1  # 戻り値にエラー文を混ぜない
+    focus=$(python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$2" --tui-focus 2>/dev/null) || focus=unknown
+    [ "$focus" = unknown ] || break
+    sleep 0.2
+  done
+  printf '%s\n' "$focus"
+}
 
-def border(line):
-    # 純粋な罫線だけの行に加え、`──── <session名> ──` のように罫線の途中に
-    # タイトルが埋め込まれる実レイアウト(2026-08-29, project-accounting実機で確認)にも対応する。
-    # 末尾の罫線は、ターミナル幅とセッション名の長さの組み合わせによっては
-    # 1文字だけになることがある(2026-08-31, project-b実機で確認: "…project-b ─"で
-    # 末尾1文字のみとなりUNKNOWN誤判定・REFUSEDが発生)。末尾側だけ1文字以上に緩和する。
-    return bool(re.match(r"^\s*[─━]{2,}(?:\s+\S.*\S)?\s*[─━]{1,}\s*$", line))
-
-candidate = None
-for i in range(len(lines) - 1, -1, -1):
-    # 選択ダイアログの「❯ 1. ...」は入力プロンプトとして扱わない。
-    prompt = re.match(r"^\s*[❯>](.*)$", lines[i])
-    if not prompt or re.match(r"^\s*\d{1,2}\.\s", prompt.group(1)):
-        continue
-    before = next((j for j in range(i - 1, max(-1, i - 4), -1) if border(lines[j])), None)
-    after = next((j for j in range(i + 1, len(lines)) if border(lines[j])), None)
-    if before is not None and after is not None:
-        candidate = (i, after)
-        break
-
-if candidate is None:
-    print("UNKNOWN")
-    sys.exit()
-
-i, end = candidate
-first = re.sub(r"^\s*[❯>]\s?", "", lines[i], count=1).rstrip()
-parts = [first]
-parts.extend(line.strip() for line in lines[i + 1:end])
-# 右端に上書き描画される footer/広告の断片(2026-10-10 demo-3実機: 本文行末に
-# "← 2 agents" や "ad· Example — …" が混ざった)を除いてから比較する。
-overlay = re.compile(r"\s*(?:←\s*[0-9]+\s+agents?\b.*|ad·.*|/rc\s*$)")
-parts = [overlay.sub("", part) for part in parts]
-actual = "".join(parts)
-expected = os.environ.get("WK_EXPECTED_INPUT", "")
-normalize = lambda value: "".join(value.split())
-actual_norm, expected_norm = normalize(actual), normalize(expected)
-
-if not actual_norm:
-    print("EMPTY")
-elif expected and (actual == expected or actual_norm == expected_norm):
-    print("MATCH")
-elif expected_norm and len(actual_norm) >= min(8, len(expected_norm)) and actual_norm in expected_norm:
-    # 長文では入力欄の表示範囲が本文の一部だけになるため、その場合だけ NEAR とする。
-    print("NEAR")
-elif expected_norm and len(actual_norm) >= 8:
-    # 上書き断片の除去漏れ(広告文の欠片が本文中に1〜数文字混ざる等)は、本文との
-    # 一致率で救う。入力欄が本文の一部だけを表示する場合も含め、表示された文字の
-    # 9割以上が本文と順序込みで一致すれば NEAR とする(無関係な入力は一致率が低い)。
-    import difflib
-    matched = sum(b.size for b in difflib.SequenceMatcher(None, actual_norm, expected_norm, autojunk=False).get_matching_blocks())
-    print("NEAR" if matched >= 0.85 * len(actual_norm) else "OTHER")
-else:
-    print("OTHER")
-PY
+# 本文を入れてから Enter を送るまでの間にもダイアログは開く。Enter は既定の選択肢を確定しうるので、
+# キーが入力欄に入り、答えを待つダイアログも無いと確かめられた時だけ送る。
+wk_cmd_submit() { # $1=exact screen id $2=hardcopy path -> 0:Enterを送った / 1:送っていない(理由はstderr)
+  if [ "$(wk_key_focus "$1" "$2")" != composer ]; then
+    echo "REFUSED: 本文を入れた後に選択ダイアログが開いたか、画面を読めないため、Enter を送りませんでした（未送信） -> $1" >&2
+    return 1
+  fi
+  "$SCREEN" -S "$1" -p 0 -X stuff "$(printf \\r)"
 }
 
 # 現在のcomposerをwk-status.pyと同じparserで分類する。hardcopyだけでは候補表示と
@@ -918,6 +979,7 @@ wk_cmd_confirm_submission() { # $1=exact screen id $2=hardcopy path $3=送信本
   state=$(wk_cmd_input_state "$S" "$cap" "$text")
   case "$state" in
     EMPTY)
+      WK_OWN_PASTE=""  # 自分の本文は入力欄を離れた。この後の折りたたみ表示は別の貼り付け
       echo "  submission confirmed: input is empty"
       return 0
       ;;
@@ -925,11 +987,17 @@ wk_cmd_confirm_submission() { # $1=exact screen id $2=hardcopy path $3=送信本
       echo "  submission confirmed: screen session has ended (likely a normal exit)"
       return 0
       ;;
+    DIALOG)
+      WK_OWN_PASTE=""
+      echo "  submission confirmed: a selection dialog is open and the composer holds no text"
+      return 0
+      ;;
     MATCH|NEAR)
       "$SCREEN" -S "$S" -p 0 -X stuff "$(printf \\r)"
       sleep 0.3
       state=$(wk_cmd_input_state "$S" "$cap" "$text")
-      if [ "$state" = "EMPTY" ] || [ "$state" = "ENDED" ]; then
+      if [ "$state" = "EMPTY" ] || [ "$state" = "ENDED" ] || [ "$state" = "DIALOG" ]; then
+        WK_OWN_PASTE=""
         echo "  submission confirmed after Enter retry: input is empty or session ended"
         return 0
       fi
@@ -956,7 +1024,8 @@ wk_cmd_report_unsent() { # $1=exact screen id $2=hardcopy path $3=送信本文
   local S="$1" cap="$2" text="$3" input_state char_count
   input_state=$(wk_cmd_input_state "$S" "$cap" "$text")
   case "$input_state" in
-    MATCH|NEAR)
+    # DIALOG_MATCH: キーは入力欄に入る。残すと、ダイアログへ答える番号が本文に入ってしまう。
+    MATCH|NEAR|DIALOG_MATCH)
       char_count=$(WK_TEXT="$text" python3 -c 'import os; print(len(os.environ["WK_TEXT"]))')
       if wk_stuff_backspaces "$S" "$char_count"; then
         echo "      cleanup: このコールでstuffした本文 ${char_count}文字分のbackspaceを送信しました"
@@ -964,13 +1033,13 @@ wk_cmd_report_unsent() { # $1=exact screen id $2=hardcopy path $3=送信本文
         echo "      cleanup WARN: backspace送信中にscreenエラーが発生しました（追加送信はしません）"
       fi
       ;;
-    EMPTY)
+    EMPTY|DIALOG)
       echo "      cleanup skipped: 入力欄は既に空でした（無関係な入力を消さないためbackspaceなし）"
       ;;
     ENDED)
       echo "      cleanup skipped: screenセッションが既に消滅していました（backspaceなし）"
       ;;
-    OTHER)
+    OTHER|DIALOG_OTHER)
       echo "      cleanup skipped: 入力欄が送信本文と異なる状態でした（無関係な入力を消さないためbackspaceなし）"
       ;;
     *)
@@ -986,6 +1055,7 @@ wk_cmd_report_unsent() { # $1=exact screen id $2=hardcopy path $3=送信本文
 wk_cmd_queue_busy_input() { # $1=exact screen id $2=hardcopy path $3=text
   local S="$1" cap="$2" text="$3" state paste poll=0
 
+  WK_OWN_PASTE=""
   state=$(wk_composer_state "$S" "$cap")
   if [ "$state" != "empty" ]; then
     echo "FAILED: session busy ${S}: queued_input前の入力欄が空ではありません (state=$state)" >&2
@@ -1014,8 +1084,9 @@ wk_cmd_queue_busy_input() { # $1=exact screen id $2=hardcopy path $3=text
     wk_cmd_report_unsent "$S" "$cap" "$text"
     return 1
   fi
+  wk_cmd_record_paste "$S" "$cap" "$text"
 
-  if ! "$SCREEN" -S "$S" -p 0 -X stuff "$(printf \\r)"; then
+  if ! wk_cmd_submit "$S" "$cap"; then
     echo "FAILED: session busy ${S}: queued_input用のEnterを送れませんでした" >&2
     wk_cmd_report_unsent "$S" "$cap" "$text"
     return 1
@@ -1381,10 +1452,11 @@ case "$cmd" in
     fi
     ;;
   new)
-    new_usage="usage: sc new <name> [--agent claude|codex|gemini|agy] [--auto] [--continue|-c] [--resume|-r <id>] [--fork] [--teleport <cloud-session-id>] [--replace-sid] [--plain] [--model <name>] [--effort <level>] [--add-dir <dir>] [--config-dir <path>] [--suffix <yyy>] [dir]"
+    new_usage="usage: sc new <name> [--agent claude|codex|gemini|agy] [--auto | --continue|-c | --resume|-r <id> [--fork] | --teleport <cloud-session-id>] [--replace-sid] [--plain] [--model <name>] [--effort <level>] [--add-dir <dir>] [--config-dir <path>] [--suffix <yyy>] [dir]"
+    new_auto_help="  --auto: 権限確認を省いて無人実行する。dir を含む Git リポジトリの隣に HEAD から新しい worktree(<repo>-wk-auto-<ID>)を作り、そこで起動する。未コミット・未追跡のファイルは入らない。worktree は終了後も残る。--continue / --resume / --teleport / --add-dir とは併用できない"
     requested_name=${1:-}
     case "$requested_name" in
-      -h|--help) echo "$new_usage"; exit 0 ;;
+      -h|--help) echo "$new_usage"; echo "$new_auto_help"; exit 0 ;;
     esac
     [ -z "$requested_name" ] && { echo "$new_usage"; exit 1; }
     case "$requested_name" in
@@ -1411,6 +1483,7 @@ case "$cmd" in
     agy_add_dirs=()
     allocation_lock_held=""
     lifecycle_lock_held=""
+    restart_auto=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --agent)
@@ -1449,6 +1522,8 @@ case "$cmd" in
           model="$1";;
         --allocation-lock-held) allocation_lock_held=1;;
         --lifecycle-lock-held) lifecycle_lock_held=1;;
+        # sc restart / resume が無人実行を引き継ぐための内部フラグ。記録と worktree は起動直前に確かめ直す。
+        --restart-auto)        restart_auto=1;;
         # sc restart が旧論理名を保ったまま再生成するための内部フラグ。通常のCLI利用では
         # base名の自動採番を使う。
         --exact-name)          exact_name=1;;
@@ -1480,7 +1555,7 @@ case "$cmd" in
             *[!A-Za-z0-9_-]*) echo "sc new: --suffix の値 '$1' に使用できない文字が含まれています(英数字・_・-のみ)" >&2; exit 1;;
           esac
           new_suffix="$1";;
-        -h|--help)             echo "$new_usage"; exit 0;;
+        -h|--help)             echo "$new_usage"; echo "$new_auto_help"; exit 0;;
         -*)                    echo "$new_usage" >&2; exit 1;;
         *)                     extra_dir="$1";;
       esac
@@ -1622,6 +1697,16 @@ case "$cmd" in
         exit 1
       fi
     fi
+    if [ -n "$auto_flag" ]; then
+      if [ -n "$resume_id$continue_mode$teleport_id" ]; then
+        echo 'sc new: --auto requires a fresh session in a fresh worktree' >&2
+        exit 1
+      fi
+      if [ "${#agy_add_dirs[@]}" -gt 0 ]; then
+        echo 'sc new: --auto cannot be combined with --add-dir' >&2
+        exit 1
+      fi
+    fi
     # A .sid record is a durable name -> transcript binding, not disposable
     # launch metadata.  Serialize the live-screen check through publication so
     # direct invocations cannot race the spawner or each other.
@@ -1648,6 +1733,8 @@ case "$cmd" in
     WK_SID_IDENTITY_LOCK_PATH=""
     agy_unregistered_screen=""
     launch_attempted=""
+    launch_unused=""  # screen の起動が失敗し、窓もプロセスも無いと確かめた
+    launching_recorded=""
     sid_snapshot=$(mktemp "$SID_DIR/.${name}.sid.snapshot.XXXXXX") || {
       wk_sid_lock_release "$sid_lock_dir"
       printf 'FAIL %s %s sid snapshotを作成できません\n' "$name" "$dir" >&2
@@ -1658,7 +1745,12 @@ case "$cmd" in
             if [ -n "$launch_attempted" ]; then wk_admission unverified --token "$WK_ADMISSION_TOKEN" >/dev/null || printf "FAIL %s: could not record unverified launch; reservation retained\n" "$name" >&2
             else wk_admission release --token "$WK_ADMISSION_TOKEN" >/dev/null; fi
           fi
-          rm -f "$sid_snapshot"; wk_sid_lock_release "${WK_SID_IDENTITY_LOCK_PATH:-}"; wk_sid_lock_release "$sid_lock_dir"; wk_sid_lock_release "${base_lock_dir:-}"' EXIT
+          # エージェントが一度でも動いたかもしれない時は、作業フォルダの記録を残す。
+          if [ -n "$launching_recorded" ] && { [ -z "$launch_attempted" ] || [ -n "$launch_unused" ]; }; then
+            rm -f "$SID_DIR/$name.launching"
+            [ -e "$SID_DIR/$name.sid" ] || rm -f "$SID_DIR/$name.dirs"
+          fi
+          wk_auto_cleanup; rm -f "$sid_snapshot"; wk_sid_lock_release "${WK_SID_IDENTITY_LOCK_PATH:-}"; wk_sid_lock_release "$sid_lock_dir"; wk_sid_lock_release "${base_lock_dir:-}"' EXIT
     trap 'exit 1' HUP INT QUIT TERM
     if ! wk_sid_record_snapshot "$SID_DIR" "$name" "$sid_snapshot"; then
       printf 'FAIL %s %s existing sid record is unreadable, malformed, or case-colliding; left unchanged\n' "$name" "$dir" >&2
@@ -1731,6 +1823,12 @@ case "$cmd" in
         printf 'REFUSED %s: session lifecycle state could not be determined; left unchanged\n' "$name" >&2
         exit 2 ;;
     esac
+    launching_recorded=1
+    if ! wk_launching_record "$SID_DIR" "$name" "$dir" \
+      || ! wk_extra_dirs_record "$SID_DIR" "$name" "$dir" "${agy_add_dirs[@]+"${agy_add_dirs[@]}"}"; then
+      printf 'FAIL %s %s 起動先を記録できません\n' "$name" "$dir" >&2
+      exit 1
+    fi
     # A non-fork explicit resume of the binding currently represented by an
     # immutable generation is a reconnect, not a new generation.  Keep that
     # generation untouched; only the mutable pointer's launch metadata is
@@ -1785,6 +1883,42 @@ case "$cmd" in
       exit "$admission_rc"
     fi
     eval "$admission_out"
+    if [ -n "$auto_flag" ]; then
+      [ -z "${WK_SPAWN_REQUEST_ID:-}" ] || REQ="${WK_SPAWN_BASE:-$HOME/.local/share/wk-spawn}/requests"
+      if ! wk_auto_checkout "$dir"; then
+        [ -z "$REQUEST_CANCEL_REASON" ] || printf 'FAIL %s: request cancelled: %s\n' "$name" "$REQUEST_CANCEL_REASON" >&2
+        exit 1
+      fi
+      dir="$WK_AUTO_DIR"
+      wk_launch_diag_meta dir "$dir"
+      if ! wk_launching_record "$SID_DIR" "$name" "$dir"; then
+        printf 'FAIL %s %s 起動先を記録できません\n' "$name" "$dir" >&2
+        exit 1
+      fi
+      if [ -n "$config_dir" ] && [ -n "${allowed_dirs:-}" ] && ! wk_dir_matches_allowed "$dir" "$allowed_dirs"; then
+        printf 'FAIL %s %s config_dirの許可dirに一致しません\n' "$name" "$dir" >&2
+        exit 1
+      fi
+      if [ -n "${WK_SPAWN_REQUEST_ID:-}" ] && request_is_cancelled "$WK_SPAWN_REQUEST_ID"; then
+        printf 'FAIL %s: request cancelled: %s\n' "$name" "$REQUEST_CANCEL_REASON" >&2
+        exit 1
+      fi
+    elif [ -n "$restart_auto" ]; then
+      if [ -n "$lifecycle_lock_held" ] && [ -n "$resume_id" ] && wk_auto_resumable "$name" "$dir"; then
+        auto_flag="--dangerously-skip-permissions"
+      else
+        printf 'WARNING %s: not verified as a dedicated --auto worktree; starting with normal permissions\n' "$name" >&2
+      fi
+    fi
+    if [ -n "$auto_flag" ]; then
+      git_unsets=(-u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX -u GIT_SHALLOW_FILE -u GIT_REPLACE_REF_BASE -u GIT_GRAFT_FILE -u GIT_IMPLICIT_WORK_TREE -u GIT_NAMESPACE -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_NO_REPLACE_OBJECTS)
+      CLEAN="$CLEAN ${git_unsets[*]}"
+    # 通常の権限で起動した後に確認で失敗しても、次の restart が古い記録で無人実行に戻らないようにする。
+    elif ! wk_auto_record "$name" ""; then
+      printf 'FAIL %s %s 古い --auto の記録を消せないため起動しません\n' "$name" "$dir" >&2
+      exit 1
+    fi
+    [ -z "${WK_SPAWN_CHECKOUT_DONE:-}" ] || : > "$WK_SPAWN_CHECKOUT_DONE"
     S=$(sess "$name")
     if [ "$agent" = agy ]; then
       launch_id="$launch_diag_id"
@@ -1801,9 +1935,12 @@ case "$cmd" in
       agy_args+=("${agy_add_dirs[@]+"${agy_add_dirs[@]}"}")
       [ -z "$resume_id" ] || agy_args+=(--conversation "$resume_id")
       [ -z "$continue_mode" ] || agy_args+=(--continue)
+      auto_launch_dir="$WK_AUTO_DIR"; WK_AUTO_DIR=""
       launch_attempted=1
       if ! TERM=xterm-256color "$SCREEN" -U -dmS "$S" bash -c 'cd -- "$1" && shift && exec "$@"' \
-        wk-agy "$dir" env -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_SESSION_ACCESS_TOKEN -u CLAUDE_CODE_ENVIRONMENT_KIND -u CLAUDE_CODE_USE_CCR_V2 -u CLAUDE_CODE_POST_FOR_SESSION_INGRESS_V2 -u CLAUDE_CODE_WORKER_EPOCH -u CLAUDE_CODE_EXECPATH -u CLAUDE_CODE_TMPDIR -u WK_SCRATCH -u WK_PARENT_SESSION_ID -u WK_SPAWN_REQUEST_ID -u WK_SPAWN_CONTEXT_FILE -u WK_RESTART_NAME "WK_SESSION_NAME=$name" "WK_AGENT=$agent" "WK_DEPTH=$WK_CHILD_DEPTH" "WK_ROOT=$WK_CHILD_ROOT" "$agy_bin" "${agy_args[@]}"; then
+        wk-agy "$dir" env ${git_unsets[@]+"${git_unsets[@]}"} -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_SESSION_ACCESS_TOKEN -u CLAUDE_CODE_ENVIRONMENT_KIND -u CLAUDE_CODE_USE_CCR_V2 -u CLAUDE_CODE_POST_FOR_SESSION_INGRESS_V2 -u CLAUDE_CODE_WORKER_EPOCH -u CLAUDE_CODE_EXECPATH -u CLAUDE_CODE_TMPDIR -u WK_SCRATCH -u WK_PARENT_SESSION_ID -u WK_SPAWN_REQUEST_ID -u WK_SPAWN_CONTEXT_FILE -u WK_SPAWN_CHECKOUT_DONE -u WK_RESTART_NAME "WK_SESSION_NAME=$name" "WK_AGENT=$agent" "WK_DEPTH=$WK_CHILD_DEPTH" "WK_ROOT=$WK_CHILD_ROOT" "$agy_bin" "${agy_args[@]}"; then
+        # 窓もプロセスも無いと確かめられた時だけ、使われなかった worktree を片付ける。
+        [ "$(wk_session_lifecycle_state "$name" "$CLA")" != absent ] || { WK_AUTO_DIR="$auto_launch_dir"; launch_unused=1; }
         printf 'FAIL %s %s agy screen launch failed\n' "$name" "$dir" >&2
         exit 1
       fi
@@ -1936,8 +2073,10 @@ case "$cmd" in
         "${wk_flag}--name $name $auto_flag$resume_flag$model_flag$state_settings_flag --append-system-prompt <${#scratch_prompt_q}文字・省略>"
     fi
     wk_launch_diag_mark phase "screen launch session=$S"
+    auto_launch_dir="$WK_AUTO_DIR"; WK_AUTO_DIR=""
     launch_attempted=1
     if ! TERM=xterm-256color "$SCREEN" -U -dmS "$S" bash -lc "cd '$dir' && ${diag_stderr_redirect}exec $clean_env '$CLA' ${wk_flag}--name '$name' $auto_flag$resume_flag$model_flag$state_settings_flag$scratch_flag" 2>>"$screen_stderr_file"; then
+      [ "$(wk_session_lifecycle_state "$name" "$CLA")" != absent ] || { WK_AUTO_DIR="$auto_launch_dir"; launch_unused=1; }
       wk_launch_diag_result "FAIL screen launch failed"
       printf 'FAIL %s %s screen launch failed%s\n' "$name" "$dir" "$(wk_launch_diag_fail_suffix)" >&2
       exit 1
@@ -2173,6 +2312,8 @@ case "$cmd" in
         printf 'FAIL %s %s published sid pointer does not match generation %s\n' "$name" "$dir" "$sid_generation_verify" >&2
         exit 1
       fi
+      rm -f "$SID_DIR/$name.launching"
+      launching_recorded=""
       # rm_f_session_scope_guard.py が親セッションに子のscratchpad削除を許可するための系統記録。
       if [ "$agent" != agy ]; then
         python3 "$WK_SCRIPT_DIR/wk_scratch.py" lineage "$sid" || true
@@ -2244,6 +2385,8 @@ case "$cmd" in
     # 未指定の起動は記録を消し、以後の restart も settings.json の既定に従わせる。
     wk_model_record "$name" "$model" \
       || printf 'NOTE %s: モデル指定(%s)の記録に失敗しました。restart では引き継がれません\n' "$name" "$model" >&2
+    wk_auto_record "$name" "${auto_flag:+$dir}" \
+      || printf 'NOTE %s: --auto の記録を更新できませんでした。restart では無人実行を引き継がないことがあります\n' "$name" >&2
     wk_launch_diag_result "OK pid=$WK_LAUNCH_PID${model:+ model=$model}"
     if [ "$agent" = agy ]; then
       printf 'OK %s %s pid=%s agent=agy\n' "$name" "$dir" "$WK_LAUNCH_PID"
@@ -2389,25 +2532,38 @@ case "$cmd" in
       echo "restart $name: 現行 session=$sid → kill → resume"
     fi
     S=$(wk_resolve_session "$name") || S=""
+    restart_claude_pid=""
     if [ -n "$S" ]; then
       if [ "$restart_agent" = agy ]; then
         wk_soft_kill "$S" 12 || wk_hard_kill "$S" || exit 1
       else
+        # quit で screen が落ちると親子関係を辿れなくなるため、先に確定する。
+        # hard kill と同じく、ps の失敗を「claude は居ない」と読まない。確かめられなければ何も止めずに中止する。
+        if ! restart_claude_pid=$(wk_find_claude_pid "${S%%.*}" "$CLA"); then
+          if ! "${WK_VERIFY_PS:-/bin/ps}" -axo pid= >/dev/null 2>&1; then
+            echo "restart $name: ps に失敗し、旧窓 $S の claude を確認できません。何も止めずに中止します。" >&2
+            exit 1
+          fi
+          restart_claude_pid=$(wk_find_claude_pid "${S%%.*}" "$CLA") || restart_claude_pid=""
+        fi
         "$SCREEN" -S "$S" -X quit 2>/dev/null
       fi
     fi
     # 2026-09-05: 「旧窓を閉じた」ことを確認してから次へ進む。
     # 壊れたセッション文脈(mach lookup 不能)では `screen -X quit` が黙って失敗し、旧窓が残ったまま
     # `sc new` が "already running" で何もせず、それを OK と報告する二重の見逃しが実際に起きた。
+    # 窓が消えても claude が SIGHUP を無視して残ると、同じ会話を2つのプロセスが開くことになるため、
+    # 配下の claude の終了まで待つ。子孫全部を止める wk_hard_kill は、窓の中から自分を restart した
+    # 時にこの処理自身まで止めるので使わない。
     if [ -n "$S" ] && [ "$restart_agent" = claude ]; then
       i=0
-      while "$SCREEN" -ls 2>/dev/null | grep -q "\.$S[[:space:]]"; do
+      while wk_session_alive "$S" || { [ -n "$restart_claude_pid" ] && wk_pid_alive "$restart_claude_pid"; }; do
         i=$((i+1))
-        if [ "$i" -eq 4 ]; then
-          echo "restart $name: 旧窓 $S が quit で閉じないため配下の claude を kill します" >&2
-          pids=$(pgrep -f -- "remote-control --name $name( |\$)" 2>/dev/null)
-          [ -n "$pids" ] && kill $pids 2>/dev/null
+        if [ "$i" -eq 4 ] && [ -n "$restart_claude_pid" ]; then
+          echo "restart $name: 旧窓 $S が quit で終わらないため配下の claude を kill します" >&2
+          kill "$restart_claude_pid" 2>/dev/null
         fi
+        [ "$i" -ne 8 ] || [ -z "$restart_claude_pid" ] || kill -KILL "$restart_claude_pid" 2>/dev/null
         if [ "$i" -ge 10 ]; then
           echo "restart $name: 旧窓 $S を閉じられませんでした(quit/kill とも無効)。中止。" >&2
           exit 1
@@ -2426,6 +2582,12 @@ case "$cmd" in
     if restart_model=$(wk_model_recorded "$name"); then
       restart_config_args+=(--model "$restart_model")
       echo "restart $name: model=$restart_model を引き継ぎます"
+    fi
+    if wk_auto_resumable "$name" "$dir"; then
+      restart_config_args+=(--restart-auto)
+      echo "restart $name: --auto(無人実行)を引き継ぎます"
+    elif [ -e "$(wk_auto_file "$name")" ] || [[ "$dir" =~ -wk-auto-[0-9a-f]{32}(/|$) ]]; then
+      echo "WARNING $name: --auto で起動した専用の worktree だと確かめられないため、通常の権限で起動します" >&2
     fi
     sc_req_command=$(command -v sc-req || command -v wk-req || printf '%s' "$WK_SCRIPT_DIR/sc-req")
     WK_RESTART_NAME="$name" WK_LIFECYCLE_LOCK_HELD=1 "$sc_req_command" "$name" --exact-name --resume "$sid" --agent "$restart_agent" "${restart_config_args[@]+"${restart_config_args[@]}"}" "$dir"
@@ -2611,8 +2773,8 @@ PY
   rename)
     # sc rename <old> <new>
     #   wk の台帳上の名前を <old> から <new> へ移し、Claude の会話名も /rename で <new> にする。
-    #   移すもの: screen 名(wk-<old>→wk-<new>)、sid/<old>.sid(.suspended)、status/<old>/、
-    #   launch/<old>/、asid/<PID>.wk-<old>.asid、codex|gemini/<old>.json、admission の tree.json のキー。
+    #   移すもの: screen 名(wk-<old>→wk-<new>)、sid/<old>.sid(.suspended/.launching/.dirs)、status/<old>/、
+    #   launch/<old>/、asid/<PID>.wk-<old>.asid、auto/<old>.auto、codex|gemini/<old>.json、admission の tree.json のキー。
     #   動いているプロセスの環境変数(WK_SESSION_NAME / WK_STATE_FILE / STY)は起動時のまま残るため、
     #   次に起動し直す(sc restart <new> 等)まで sc status にこのセッションの状態は出ない。
     old=${1:-}; new=${2:-}
@@ -2637,7 +2799,7 @@ PY
     if wk_resolve_session "$new" >/dev/null 2>&1; then echo "REFUSED: ${PFX}${new} は既に動いています" >&2; exit 2; fi
     pid=${S%%.*}
     rename_exists() { [ -e "$1" ] || [ -L "$1" ]; }
-    for f in "$sid_dir/$new.sid" "$sid_dir/$new.suspended" "$st_dir/$new" "$base/launch/$new" "$base/asid/$pid.${PFX}$new.asid" "$cx_dir/$new.json" "$gm_dir/$new.json"; do
+    for f in "$sid_dir/$new.sid" "$sid_dir/$new.suspended" "$sid_dir/$new.launching" "$sid_dir/$new.dirs" "$st_dir/$new" "$base/launch/$new" "$base/asid/$pid.${PFX}$new.asid" "$base/auto/$new.auto" "$cx_dir/$new.json" "$gm_dir/$new.json"; do
       rename_exists "$f" && { echo "REFUSED: 移し先が既にあります: $f" >&2; exit 2; }
     done
     rename_exists "$sid_dir/.locks/$old.lock" && { echo "REFUSED: $sid_dir/.locks/$old.lock があります(操作中の可能性)" >&2; exit 2; }
@@ -2686,9 +2848,12 @@ PY
     }
     mvone "$sid_dir/$old.sid" "$sid_dir/$new.sid" \
       && mvone "$sid_dir/$old.suspended" "$sid_dir/$new.suspended" \
+      && mvone "$sid_dir/$old.launching" "$sid_dir/$new.launching" \
+      && mvone "$sid_dir/$old.dirs" "$sid_dir/$new.dirs" \
       && mvone "$st_dir/$old" "$st_dir/$new" \
       && mvone "$base/launch/$old" "$base/launch/$new" \
       && mvone "$base/asid/$pid.${PFX}$old.asid" "$base/asid/$pid.${PFX}$new.asid" \
+      && mvone "$base/auto/$old.auto" "$base/auto/$new.auto" \
       && mvone "$cx_dir/$old.json" "$cx_dir/$new.json" \
       && mvone "$gm_dir/$old.json" "$gm_dir/$new.json" || { rename_rollback; exit 1; }
 
@@ -2788,6 +2953,7 @@ BASH
     # 全 jsonl の行数をスナップショット。
     # 「ls -t で最新」方式は、親(launcher)と子が同じ dir の場合に親自身の jsonl を掴む事故があるため廃止。
     # どの jsonl に送信テキストが user メッセージとして現れたかで子を特定する(=送達確認を兼ねる)。
+    running_names=$(wk_managed_session_ids | sed -E "s/^[0-9]+\.(${PFX}|${LEGACY_PFX})//")
     SNAP=$(wk_mktemp wk-snap) || exit 2
     for j in "$pdir"/*.jsonl; do [ -f "$j" ] && printf '%s %s\n' "$(wc -l < "$j" | tr -d ' ')" "$j"; done > "$SNAP" 2>/dev/null
     CAPF=$(wk_mktemp wk-cmd) || exit 2
@@ -2920,25 +3086,58 @@ BASH
     # 「黙って全部捨てられる」ため、本文はファイル経由の readreg+paste で入れる。
     PASTEF=$(wk_mktemp wk-paste) || exit 2
     printf '%s' "$text" > "$PASTEF"
-    "$SCREEN" -S "$S" -p 0 -X readreg p "$PASTEF"
-    "$SCREEN" -S "$S" -p 0 -X paste p
-    sleep 0.6
-    "$SCREEN" -S "$S" -p 0 -X stuff "$(printf \\r)"
+    if "$SCREEN" -S "$S" -p 0 -X readreg p "$PASTEF" && "$SCREEN" -S "$S" -p 0 -X paste p; then
+      sleep 0.6
+      wk_cmd_record_paste "$S" "$CAPF" "$text"
+    else
+      sleep 0.6
+    fi
     rm -f "$PASTEF"
+    if ! wk_cmd_submit "$S" "$CAPF"; then
+      echo "FAILED: 送信していません（未送信） -> $S : $text" >&2
+      wk_log_unconfirmed_cmd "$S" "dialog_before_enter" "$text"
+      wk_cmd_report_unsent "$S" "$CAPF" "$text"
+      rm -f "$CAPF" "$SNAP"
+      exit 1
+    fi
     # Enterを送っただけで終わらず、composerが空になったことを直後に確認する。
     # 本文が残る時は上の関数が既存手段(Enter再送)を一度だけ先行して試す。
     # ただし別文言は候補表示と利用者入力を区別できないので、絶対に削除しない。
     wk_cmd_confirm_submission "$S" "$CAPF" "$text" || true
     # 送達確認: 送信テキスト先頭が子 jsonl の user メッセージに現れるまで最大20秒待つ。
-    # 10秒時点で未達なら Enter を1回だけ再送(swallowed Enter 対策)。
+    # 10秒時点で未達なら Enter を1回だけ再送(swallowed Enter 対策)。送るのは本文が入力欄に
+    # 残っている時だけ。待つ間に許可ダイアログ等が開いていると、Enter が既定の選択肢を確定する。
     export WK_TEXT="$text"
+    live_launch=$(wk_screen_launch_id "${S%%.*}")
     f=""; base=0; delivered=""
     d=0
     while [ $d -lt 20 ]; do
       sleep 2; d=$((d+2))
-      hit=$(python3 - "$SNAP" "$pdir" <<'PY'
+      hit=$(python3 - "$SNAP" "$pdir" "$HOME/.local/share/wk-spawn/sid" "$name" \
+        "${WK_STATE_DIR:-$HOME/.local/share/wk-spawn/status}/$name/state.json" "$live_launch" "$running_names" <<'PY'
 import json,sys,os,glob
-snapf,pdir=sys.argv[1],sys.argv[2]
+snapf,pdir,sid_dir,name,statef,launch,running=sys.argv[1:8]
+running=running.split()
+# 同じ文面を複数のセッションへ送ると(archive の要約依頼など)、別セッションの会話に
+# 残る同文を拾って送達済みと誤り、その返答を読み戻す。台帳で他名のものと分かる会話は除く。
+# ただし台帳は起動時の値なので、窓の中の /resume などで、この窓が他名の会話を開いていることがある。
+# いまの起動の状態 hook がその会話を示す時は除かない。示せなくても、送信前に他名の窓が動いて
+# いなければ、送信後に増えた行(active に無い会話)は他名の窓が書いたものではない。
+own=''; others=set(); active=set()
+for rec in glob.glob(sid_dir+'/*.sid'):
+    try: sid=open(rec,encoding='utf-8',errors='replace').readline().rstrip('\n').split('\t')[0]
+    except OSError: continue
+    if os.path.basename(rec)==name+'.sid': own=sid
+    elif sid:
+        others.add(sid)
+        if os.path.basename(rec)[:-4] in running: active.add(sid)
+mine={own}
+if launch:
+    try:
+        state=json.load(open(statef,encoding='utf-8'))
+        if state.get('launch_id')==launch: mine.add(state.get('session_id'))
+    except (OSError,ValueError,AttributeError): pass
+def foreign(path, sids): return os.path.basename(path)[:-6] in sids-mine
 snap={}
 for ln in open(snapf):
     p=ln.strip().split(None,1)
@@ -2957,13 +3156,15 @@ def scan(path, b):
     return False
 for path in glob.glob(pdir+'/*.jsonl'):
     b=snap.get(path,0)
+    if foreign(path,active): continue
     if scan(path,b): print(path,b); sys.exit(0)
 # フォールバック: dir 解決が実セッションの cwd とずれている場合に備え、
-# 直近3分以内に更新された全 projects 配下の jsonl の末尾400行も探す
+# 直近3分以内に更新された全 projects 配下の jsonl の末尾400行も探す。
+# 送信前からある同文も拾うため、他名の窓が止まっていても除く。
 import time
 now=time.time()
 for path in glob.glob(os.path.expanduser('~/.claude/projects/*/*.jsonl')):
-    if path.startswith(pdir): continue
+    if path.startswith(pdir) or foreign(path,others): continue
     try:
         if now-os.path.getmtime(path)>180: continue
         total=sum(1 for _ in open(path,encoding='utf-8',errors='replace'))
@@ -2972,9 +3173,14 @@ for path in glob.glob(os.path.expanduser('~/.claude/projects/*/*.jsonl')):
 PY
 )
       if [ -n "$hit" ]; then f=${hit% *}; base=${hit##* }; delivered=1; break; fi
-      [ $d -eq 10 ] && "$SCREEN" -S "$S" -p 0 -X stuff "$(printf \\r)"
+      if [ $d -eq 10 ]; then
+        case "$(wk_cmd_input_state "$S" "$CAPF" "$text")" in
+          MATCH|NEAR) "$SCREEN" -S "$S" -p 0 -X stuff "$(printf \\r)" ;;
+        esac
+      fi
     done
     if [ -n "$delivered" ]; then
+      WK_OWN_PASTE=""  # 本文は会話に入った。残る折りたたみ表示は、同時に貼り付けられた別の物
       # transcriptに現れても画面側が入力を残すケースを見逃さない。ここでも本文一致時だけ
       # Enterを再送し、別文言は候補表示/利用者入力の競合として警告だけに留める。
       # 2026-10-02: ここのconfirm失敗は従来 `|| true` で握り潰され、長文の一部だけが
@@ -3086,7 +3292,7 @@ PY
 
     # (a) 選択ダイアログ・busyでないことを確認する。cmdのbusy()と違い、ここは一発勝負の
     # 確認であって待機はしない(busy中なら今は触らない、で止まるのが安全側)。
-    cd_dlg=$(wk_check_known_dialog "$S")
+    cd_dlg=$(wk_check_known_dialog "$S" observe)
     cd_dlg_rc=$?
     if [ "$cd_dlg_rc" -eq 0 ]; then
       echo "REFUSED: 既知ダイアログが出ていました(自動応答は行っていません。安全のため今回は中断します) -> $S ($cd_dlg)" >&2
@@ -3427,16 +3633,14 @@ PY
     #   道具。「何を選ぶか」を決めるのは呼び出し元(Claudeセッション)とユーザーの役目で、
     #   wk select自身は選択肢の中身を判断しない(画面上部の「ダイアログには2種類」原則参照)。
     #
-    #   footer文言は実機観測で複数種類あることが分かっている:
-    #     "Enter to select · ↑/↓ to navigate"      (AskUserQuestion型)
-    #     "Enter to confirm · Esc to cancel"        (trust folder / auto-mode onboarding等)
-    #     "Esc to cancel · Tab to amend · ctrl+e to explain" (Bash実行許可)
-    #   AskUserQuestion型は矢印キーで移動してEnter確定する(2026-08-23、CAPセッションでの
-    #   実害を機に追加。矢印キー送信は反映に遅延があり連続で撃つと過剰送信する実害があった
-    #   ため、1回ずつ送って選択行の変化をポーリング確認してから次を送る)。
-    #   それ以外(2026-08-25実機確認: trust folder / auto-mode onboarding / Bash許可の
-    #   3種類とも)は対象の数字キーを直接送るだけで選択行が移動する。footer文言ではなく
-    #   これで方式を分岐する(footer文言は今後も増える前提のため)。
+    #   矢印キーで目的の番号へ移し、選択行が移ったのを見てから Enter を1回だけ送る。
+    #   数字キーは使わない。記録した Claude Code 2.1.358 では数字だけで確定し、許可待ちが続く時は
+    #   次のダイアログがすぐ「1. Yes」を選んだ形で開く。そこへ Enter を送ると、利用者が見ていない
+    #   許可を確定してしまう。矢印は移動だけで確定しない(2.1.258 の許可画面でも同じ)。
+    #   矢印キー送信は反映に遅延があり連続で撃つと過剰送信する実害があった(2026-08-23)ため、
+    #   1回ずつ送って選択行の変化をポーリング確認してから次を送る。
+    #   途中でほかの端末がこのダイアログに答えると、次のダイアログが同じ位置に開く。最初に見た中身と
+    #   違うものになったら、以後のキーは一切送らない。
     name=${1:-}; target=${2:-}
     [ -z "$name" ] || [ -z "$target" ] && { echo "usage: sc select <name> <option-number>"; exit 1; }
     case "$target" in ''|*[!0-9]*) echo "usage: sc select <name> <option-number>  (numberのみ)"; exit 1;; esac
@@ -3447,68 +3651,90 @@ PY
     S=$(wk_resolve_session "$name") || S=""
     [ -z "$S" ] && { echo "no running session: ${PFX}${name} or ${LEGACY_PFX}${name}  (sc ls で確認)"; exit 1; }
     CAPF=$(wk_mktemp wk-select) || exit 2
-    parse() { # 標準出力に "現在位置 総数 方式(arrow|digit)" または NONE(ダイアログ無し) を返す
-      "$SCREEN" -S "$S" -p 0 -X redisplay 2>/dev/null
-      "$SCREEN" -S "$S" -p 0 -X hardcopy "$CAPF" 2>/dev/null
-      python3 - "$CAPF" <<'PY'
-import re,sys
-path=sys.argv[1]
-try: lines=open(path, encoding='utf-8', errors='replace').read().splitlines()
-except OSError: print("NONE"); sys.exit()
-opts=[]
-for l in lines:
-    m=re.match(r'^(\s{0,4})(❯\s?)?(\d{1,2})\.\s+\S', l)
-    if m: opts.append((int(m.group(3)), bool(m.group(2))))
-if not opts:
-    print("NONE"); sys.exit()
-total=max(n for n,_ in opts)
-cur=next((n for n,s in opts if s), None)
-if cur is None:
-    print("NONE"); sys.exit()
-mode = "arrow" if any('Enter to select' in l for l in lines) else "digit"
-print(f"{cur} {total} {mode}")
-PY
+    parse() { # 標準出力に "現在位置 総数 中身の要約"、NONE(ダイアログ無し)、DRAFT(下書きがありキーが届かない)、UNREADABLE(判定不能) を返す
+      local seen
+      : > "$CAPF"  # 前回の画面を今の画面として読まない
+      # screen は「No screen session found.」を標準出力に出す。戻り値に混ぜない。
+      "$SCREEN" -S "$S" -p 0 -X redisplay >/dev/null 2>&1
+      if ! "$SCREEN" -S "$S" -p 0 -X hardcopy "$CAPF" >/dev/null 2>&1; then
+        # 「No, exit」等で窓ごと終わった時は、ダイアログも閉じている。
+        if wk_session_alive "$S"; then echo UNREADABLE; else echo NONE; fi
+        return
+      fi
+      seen=$(python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$CAPF" --tui-select 2>/dev/null) || seen=UNREADABLE
+      printf '%s\n' "${seen:-UNREADABLE}"
+    }
+    wait_dialog() { # $1=間隔(秒) $2=回数。parse の結果を nt に入れる。NONE は2回続いた時だけ返す
+      local i prev=""
+      for ((i = 0; i < $2; i++)); do
+        sleep "$1"
+        nt=$(parse)
+        case "$nt" in
+          UNREADABLE) ;;
+          NONE) [ "$prev" != NONE ] || return 0 ;;
+          *) return 0 ;;
+        esac
+        prev=$nt
+      done
+      nt=UNREADABLE
     }
     ct=$(parse)
+    if [ "$ct" = UNREADABLE ]; then wait_dialog 0.3 5; ct=$nt; fi
+    if [ "$ct" = UNREADABLE ]; then
+      echo "FAILED: 画面を読めず、選択ダイアログの有無を確認できません。キーは送っていません (sc attach ${name} で確認)"
+      rm -f "$CAPF"; exit 1
+    fi
     [ "$ct" = "NONE" ] && { echo "no pending selection dialog for ${name} (sc attach ${name} で確認)"; rm -f "$CAPF"; exit 1; }
-    cur=$(echo "$ct" | cut -d' ' -f1); total=$(echo "$ct" | cut -d' ' -f2); mode=$(echo "$ct" | cut -d' ' -f3)
+    if [ "$ct" = DRAFT ]; then
+      echo "FAILED: 入力欄に未送信の文があり、選択のキーがダイアログに届きません。キーは送っていません (sc attach ${name} で、その文を送るか消してから選んでください)"
+      rm -f "$CAPF"; exit 1
+    fi
+    cur=$(echo "$ct" | cut -d' ' -f1); total=$(echo "$ct" | cut -d' ' -f2); asked=${ct##* }
     if [ "$target" -lt 1 ] || [ "$target" -gt "$total" ]; then
       echo "option $target out of range (1-$total)"; rm -f "$CAPF"; exit 1
     fi
-    if [ "$mode" = "digit" ]; then
-      "$SCREEN" -S "$S" -p 0 -X stuff "$target"
-      sleep 0.3
-      cur="$target"
-    else
-      tries=0
-      while [ "$cur" != "$target" ] && [ $tries -lt 20 ]; do
-        tries=$((tries+1))
-        if [ "$target" -gt "$cur" ]; then key=$'\033OB'; else key=$'\033OA'; fi
-        "$SCREEN" -S "$S" -p 0 -X stuff "$key"
-        moved=""
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
-          sleep 0.2
-          nt=$(parse)
-          [ "$nt" = "NONE" ] && { echo "dialog closed unexpectedly during navigation (sc attach ${name} で確認)"; rm -f "$CAPF"; exit 1; }
-          nc=$(echo "$nt" | cut -d' ' -f1)
-          if [ "$nc" != "$cur" ]; then cur=$nc; moved=1; break; fi
-        done
-        [ -z "$moved" ] && echo "WARN: 矢印キー未反映(cur=$cur target=$target) — 再試行します"
+    tries=0
+    while [ "$cur" != "$target" ] && [ $tries -lt 20 ]; do
+      tries=$((tries+1))
+      if [ "$target" -gt "$cur" ]; then key=$'\033OB'; else key=$'\033OA'; fi
+      "$SCREEN" -S "$S" -p 0 -X stuff "$key"
+      moved=""
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        wait_dialog 0.2 10
+        if [ "$nt" = UNREADABLE ] || [ "$nt" = DRAFT ]; then
+          echo "FAILED: 画面を読めず、選択位置を確認できません。Enter は送っていません。sc attach $name で確認してください"
+          rm -f "$CAPF"; exit 1
+        fi
+        [ "$nt" = "NONE" ] && { echo "dialog closed unexpectedly during navigation (sc attach ${name} で確認)"; rm -f "$CAPF"; exit 1; }
+        if [ "${nt##* }" != "$asked" ]; then
+          echo "FAILED: 選択の途中で、別の選択ダイアログに変わりました。Enter は送っていません。sc capture $name で確認してください"
+          rm -f "$CAPF"; exit 1
+        fi
+        nc=$(echo "$nt" | cut -d' ' -f1)
+        if [ "$nc" != "$cur" ]; then cur=$nc; moved=1; break; fi
       done
-      if [ "$cur" != "$target" ]; then
-        echo "FAILED: option $target に到達できず(現在 $cur)。sc attach $name で確認してください"
-        rm -f "$CAPF"; exit 1
-      fi
+      [ -z "$moved" ] && echo "WARN: 矢印キー未反映(cur=$cur target=$target) — 再試行します"
+    done
+    if [ "$cur" != "$target" ]; then
+      echo "FAILED: option $target に到達できず(現在 $cur)。sc attach $name で確認してください"
+      rm -f "$CAPF"; exit 1
     fi
     "$SCREEN" -S "$S" -p 0 -X stuff "$(printf \\r)"
     closed=""
     for _ in $(seq 1 15); do
-      sleep 0.3
-      [ "$(parse)" = "NONE" ] && { closed=1; break; }
+      wait_dialog 0.3 10
+      [ "$nt" = "NONE" ] && { closed=1; break; }
+      case "$nt" in UNREADABLE|DRAFT) break ;; esac
+      [ "${nt##* }" = "$asked" ] || { closed=next; break; }
     done
     rm -f "$CAPF"
-    if [ -n "$closed" ]; then
+    if [ "$closed" = next ]; then
+      echo "selected option $target -> $S (続けて別の選択ダイアログが開いています。sc capture ${name} で確認してください)"
+    elif [ -n "$closed" ]; then
       echo "selected option $target -> $S (確定確認済み)"
+    elif [ "$nt" = UNREADABLE ]; then
+      echo "FAILED: Enter送信後の画面を読めず、確定したか確認できません。sc attach $name で確認してください"
+      exit 1
     else
       echo "WARN: Enter送信後もダイアログ表示中の可能性。sc attach $name で確認してください"
     fi
@@ -3821,8 +4047,8 @@ PY
       if wk_soft_kill "$archive_screen_id" 12 >/dev/null 2>&1; then
         archive_exited=1
       else
-        "$SCREEN" -S "$archive_screen_id" -X quit >/dev/null 2>&1 || true
-        if wk_session_alive "$archive_screen_id"; then archive_exited=0; else archive_exited=1; fi
+        # quit だけでは SIGHUP を無視した claude が孤児として残る。kill と同じ経路で残存まで確かめる。
+        if wk_hard_kill "$archive_screen_id" >/dev/null; then archive_exited=1; else archive_exited=0; fi
       fi
       if [ "$archive_exited" -eq 1 ]; then
         printf 'ARCHIVED %s -> %s\n' "$archive_name" "$archive_file"
@@ -4301,7 +4527,15 @@ PY
     exit "$kill_rc"
     ;;
   killall)
-    hard=0; [ "${1:-}" = "--hard" ] && hard=1
+    hard=0
+    # 知らない引数(--help や名前)を無視して進むと全セッションを終了してしまう。
+    for a in "$@"; do
+      case "$a" in
+        --hard) hard=1 ;;
+        -h|--help) echo "usage: sc killall [--hard]"; exit 0 ;;
+        *) echo "usage: sc killall [--hard]" >&2; exit 1 ;;
+      esac
+    done
     killall_rc=0
     sessions=$(wk_managed_session_ids)
     [ -z "$sessions" ] && { echo "(no wk/rc sessions)"; exit 0; }

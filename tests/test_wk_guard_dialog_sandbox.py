@@ -14,6 +14,7 @@ class GuardDialogSandboxTests(unittest.TestCase):
 
     def shell(self, script, **env):
         e = os.environ.copy()
+        for key in ('SC_CONF_FILE', 'WK_CONF_DIR'): e.pop(key, None)
         e.update(HOME=str(self.dir), WK_TMP_DIR=str(self.dir), WK_SCRATCH_CLEANUP='0', **env)
         return subprocess.run(['bash', '-c', script], env=e, text=True, capture_output=True)
 
@@ -35,6 +36,7 @@ class GuardDialogSandboxTests(unittest.TestCase):
         blocked = self.dir / 'file'
         blocked.write_text('x')
         env = os.environ.copy()
+        for key in ('SC_CONF_FILE', 'WK_CONF_DIR'): env.pop(key, None)
         env.update(HOME=str(self.dir), WK_SPAWN_BASE=str(blocked / 'state'),
                    CODEX_SANDBOX='seatbelt', WK_SCRATCH_CLEANUP='0')
         for argv in (('sc', 'new', 'example'), ('sc', 'run', 'codex'), ('sc-req', 'example')):

@@ -30,9 +30,14 @@ WK_SPAWNER_DIR="$(cd -P "$(dirname "$WK_SPAWNER_PATH")" && pwd)"
 # shellcheck source=bin/wk-common.sh
 . "$WK_SPAWNER_DIR/wk-common.sh"
 
+notify_events_set="${WK_NOTIFY_EVENTS+x}"
+notify_events="${WK_NOTIFY_EVENTS:-}"
 set -a
 wk_load_hub_config
 set +a
+# 通知の設定は使う側が毎回読み直す。ここで環境変数に残すと、設定行を消しても通知が続く。
+unset WK_NOTIFY_EVENTS
+[ -z "$notify_events_set" ] || export WK_NOTIFY_EVENTS="$notify_events"
 BASE="${WK_SPAWN_BASE:-$HOME/.local/share/wk-spawn}"
 REQ="$BASE/requests"; RES="$BASE/results"; LOG="$BASE/spawner.log"
 SID_DIR="$HOME/.local/share/wk-spawn/sid"
@@ -43,62 +48,9 @@ log(){ echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 
 # ownerがある新プロトコルの依頼は、cancel marker・deadline・要求元PIDを確認する。
 # ownerなしは旧クライアントとの互換のため従来どおり処理する。
-request_is_cancelled() { # $1=id; return 0 if this request must not start
-  local request_id="$1" owner_file owner_pid owner_deadline owner_start now current_start
-  REQUEST_CANCEL_REASON=""
-  if [ -e "$REQ/$request_id.cancel" ]; then
-    REQUEST_CANCEL_REASON="cancel-marker"
-    return 0
-  fi
-  owner_file="$REQ/$request_id.owner"
-  [ -f "$owner_file" ] || return 1
-  IFS=$'\t' read -r owner_pid owner_deadline owner_start < "$owner_file" || {
-    REQUEST_CANCEL_REASON="owner-read-failed"
-    return 0
-  }
-  case "$owner_pid" in ''|*[!0-9]*) REQUEST_CANCEL_REASON="owner-pid-invalid"; return 0;; esac
-  if [ -n "$owner_deadline" ]; then
-    case "$owner_deadline" in *[!0-9]*) REQUEST_CANCEL_REASON="owner-deadline-invalid"; return 0;; esac
-    now=$(date +%s)
-    if [ "$now" -ge "$owner_deadline" ]; then
-      REQUEST_CANCEL_REASON="owner-deadline-expired"
-      return 0
-    fi
-  fi
-  if ! kill -0 "$owner_pid" 2>/dev/null; then
-    REQUEST_CANCEL_REASON="owner-not-alive"
-    return 0
-  fi
-  # kill -0はPID再利用を見分けられない。要求元が記録したプロセス開始時刻と現在の
-  # 開始時刻を突き合わせ、deadline内にownerが死んで同pidが別プロセスへ再利用された
-  # ケースを検知する(owner_startが空なら旧フォーマットとして従来通りスキップ)。
-  # LC_ALL=C TZ=UTCはsc-req側と表示形式を一致させるため固定(locale/TZ差異による
-  # 誤判定=生存中の同一pidをowner-pid-reused扱いする事故を防ぐ)。
-  # "unknown"はsc-req側でps取得自体に失敗した印。旧フォーマット(フィールド無し
-  # で空)とは区別し、真偽を確認できない以上fail-closedでcancel扱いにする。
-  if [ -n "$owner_start" ]; then
-    if [ "$owner_start" = "unknown" ]; then
-      REQUEST_CANCEL_REASON="owner-start-unknown"
-      return 0
-    fi
-    # psをsedへパイプすると(pipefail無しでは)psの非0終了が隠れるため、ps自体の
-    # 終了statusを直接確認する(sedへの整形は別コマンドに分離)。
-    current_start=$(LC_ALL=C TZ=UTC ps -o lstart= -p "$owner_pid" 2>/dev/null)
-    if [ $? -ne 0 ]; then
-      REQUEST_CANCEL_REASON="owner-pid-reused"
-      return 0
-    fi
-    current_start=$(printf '%s' "$current_start" | sed 's/^ *//;s/ *$//')
-    if [ -z "$current_start" ] || [ "$current_start" != "$owner_start" ]; then
-      REQUEST_CANCEL_REASON="owner-pid-reused"
-      return 0
-    fi
-  fi
-  return 1
-}
 
 request_cleanup() { # $1=id
-  rm -f "$REQ/$1.owner" "$REQ/$1.cancel" "$REQ/$1.ctx"
+  rm -f "$REQ/$1.owner" "$REQ/$1.cancel" "$REQ/$1.ctx" "$REQ/$1.claimed"
 }
 
 request_cancel() { # $1=id $2=reason
@@ -225,11 +177,14 @@ while :; do
     line=$(head -1 "$f" 2>/dev/null)
     claim_at=$(date +%s)
     if [[ "$req_mtime" =~ ^[0-9]+$ ]]; then
-      log "id=$id claimed queued_sec=$((claim_at - req_mtime)) requested_at=$(utc_stamp "$req_mtime")"
+      claimed="id=$id claimed queued_sec=$((claim_at - req_mtime)) requested_at=$(utc_stamp "$req_mtime")"
     else
-      log "id=$id claimed"
+      claimed="id=$id claimed"
     fi
-    if [[ "$line" == $'@run-v1\t'"$id" && "$id" =~ ^run-[0-9a-f]{32}$ ]]; then
+    if [[ ( "$line" == $'@run-v1\t'"$id" || "$line" == $'@run-v2\t'"$id" || "$line" == $'@run-v3\t'"$id" ) && "$id" =~ ^run-[0-9a-f]{32}$ ]]; then
+      run_protocol=()
+      [[ "$line" != $'@run-v2\t'* ]] || run_protocol=(--protocol v2)
+      [[ "$line" != $'@run-v3\t'* ]] || run_protocol=(--protocol v3)
       inflight=""
       for i in "${!worker_ids[@]}"; do
         if kill -0 "${worker_pids[$i]}" 2>/dev/null; then
@@ -239,22 +194,26 @@ while :; do
           unset 'worker_ids[i]' 'worker_pids[i]'
         fi
       done
+      # .req は worker が終わるまで残る。実行中の依頼を周回のたびに記録しない。
       [ -z "$inflight" ] || continue
+      log "$claimed"
       (
         set -- "$BASE"
         set -a
         wk_load_hub_config
         set +a
         export WK_SPAWN_BASE="$1"
-        WK_SCREEN="$(wk_find_screen)" "$(wk_python3)" "$WK_SPAWNER_DIR/sc-run.py" worker "$id" </dev/null >/dev/null 2>&1
+        WK_SCREEN="$(wk_find_screen)" "$(wk_python3)" "$WK_SPAWNER_DIR/sc-run.py" worker "$id" "${run_protocol[@]}" </dev/null >/dev/null 2>&1
         worker_status=$?
         if [ "$worker_status" -eq 75 ]; then exit 0; fi
         if [ ! -f "$1/runs/$id/result.json" ]; then
           result_tmp="$1/runs/$id/.spawner-result-$$"
           if printf '{"v":1,"id":"%s","status":"error","exit_code":1,"result":"FAIL worker exited without result (exit %s)"}\n' "$id" "$worker_status" > "$result_tmp"; then
-            ln "$result_tmp" "$1/runs/$id/result.json" 2>/dev/null || {
+            if ln "$result_tmp" "$1/runs/$id/result.json" 2>/dev/null; then
+              /bin/bash "$WK_SPAWNER_DIR/wk-notify-event.sh" "$id: error — sc result $id" </dev/null >/dev/null 2>&1 &
+            else
               [ -f "$1/runs/$id/result.json" ] || log "id=$id failed to save worker failure result"
-            }
+            fi
           else
             log "id=$id failed to save worker failure result"
           fi
@@ -267,7 +226,9 @@ while :; do
       log "id=$id run worker started pid=$!"
       continue
     fi
-    rm -f "$f"
+    log "$claimed"
+    # 処理が終わるまで中身を残す。sc run の片付けが、依頼先のフォルダを使用中と分かるようにする。
+    mv -f "$f" "$REQ/$id.claimed" || rm -f "$f"
     if request_is_cancelled "$id"; then
       request_cancel "$id" "$REQUEST_CANCEL_REASON"
       continue
@@ -392,7 +353,7 @@ while :; do
   find "$OUT_DIR" -name '*.out' -mtime +"$spawn_out_keep_days" -delete 2>/dev/null
   # cancelで先に.reqを消した依頼だけ、状態ファイルを遅延掃除する。未処理.req付きの
   # owner/cancelは保持し、後続のspawnerが必ずcancelとして扱えるようにする。
-  for state in "$REQ"/*.owner "$REQ"/*.cancel "$REQ"/*.ctx; do
+  for state in "$REQ"/*.owner "$REQ"/*.cancel "$REQ"/*.ctx "$REQ"/*.claimed; do
     [ -f "$state" ] || continue
     state_id="${state##*/}"
     state_id="${state_id%.*}"

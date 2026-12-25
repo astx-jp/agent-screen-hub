@@ -19,8 +19,10 @@ MVLOG="$TMP/mv.log"
 OUT="$TMP/output"
 EXPECTED="$TMP/expected"
 mkdir -p "$MOCK"
-old_paths=(sid/old.sid sid/old.suspended status/old launch/old asid/123.wk-old.asid codex/old.json gemini/old.json)
-new_paths=(sid/new.sid sid/new.suspended status/new launch/new asid/123.wk-new.asid codex/new.json gemini/new.json)
+# Keep the selected interpreter on the restricted PATH used by env -i.
+ln -s "$PYTHON" "$MOCK/python3"
+old_paths=(sid/old.sid sid/old.suspended sid/old.dirs status/old launch/old asid/123.wk-old.asid auto/old.auto codex/old.json gemini/old.json)
+new_paths=(sid/new.sid sid/new.suspended sid/new.dirs status/new launch/new asid/123.wk-new.asid auto/new.auto codex/new.json gemini/new.json)
 
 cat > "$MOCK/screen" <<'SH'
 #!/bin/bash
@@ -91,14 +93,16 @@ fail() {
 setup() {
   rm -rf "$HOME_DIR" "$EXPECTED"
   mkdir -p "$HOME_DIR/.config/wk" "$BASE/sid" "$BASE/status/old" \
-    "$BASE/launch/old" "$BASE/asid" "$BASE/codex" "$BASE/gemini"
+    "$BASE/launch/old" "$BASE/asid" "$BASE/auto" "$BASE/codex" "$BASE/gemini"
   : > "$BASE/admission.lock"
   # Give every path distinctive content, including directory contents.
   printf 'sid-1\t%s\t-\n' "$HOME_DIR/absent-project" > "$BASE/sid/old.sid"
   printf 'suspended\n' > "$BASE/sid/old.suspended"
+  printf '/added\0' > "$BASE/sid/old.dirs"
   printf '{"phase":"idle"}\n' > "$BASE/status/old/state.json"
   printf 'launch log\n' > "$BASE/launch/old/launch.log"
   printf 'asid-1\n' > "$BASE/asid/123.wk-old.asid"
+  printf '/worktree\n' > "$BASE/auto/old.auto"
   printf '{"codex":"old"}\n' > "$BASE/codex/old.json"
   printf '{"gemini":"old"}\n' > "$BASE/gemini/old.json"
   # Exercise the real rename branch only. The best-effort recursive `wk cmd`

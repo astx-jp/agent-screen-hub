@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Never source the caller's sc.conf: it can replace the fake screen with the real one.
+unset SC_CONF_FILE WK_CONF_DIR
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/wk-sc-alias.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT

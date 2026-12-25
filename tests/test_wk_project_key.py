@@ -29,7 +29,7 @@ CASES = (
 class ProjectKeyTests(unittest.TestCase):
     def test_shell_project_keys_match_fixed_claude_examples(self):
         env = {key: value for key, value in os.environ.items()
-               if not key.startswith("WK_") and key != "BASH_ENV"}
+               if not key.startswith("WK_") and key not in ("BASH_ENV", "SC_CONF_FILE")}
         for path, expected in CASES:
             with self.subTest(path=path):
                 result = subprocess.run(

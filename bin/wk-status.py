@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import difflib
 import hashlib
 import json
 import os
@@ -36,6 +37,16 @@ BORDER_RE = re.compile(
 # live: an empty composer's hardcopy showed a bare "─" on the line below `❯`,
 # which parse_input then read as a one-character draft).
 BORDER_DEBRIS_RE = re.compile(r"^\s*[─━]+\s*$")
+# The composer is the only row that starts, in column 0, with `❯` (or `!` in shell
+# mode) followed by U+00A0. Dialog cursors and messages already sent use an ordinary
+# space (recorded from Claude Code 2.1.258 and 2.1.358; tests/fixtures/screens).
+COMPOSER_PROMPT_RE = re.compile("^(?P<mark>[❯!])\u00a0")
+# An untitled full-width rule: the top of a dialog, or the bottom of the composer.
+PLAIN_RULE_RE = re.compile(r"^[─━]{8,}\s*$")
+MODE_FOOTER_RE = re.compile(r"^\s*(?:⏵⏵|⏸|\? for shortcuts)")
+# A dialog that opens while the composer holds text is drawn above the composer,
+# without a cursor, and says this instead of its usual key hints.
+DIALOG_OVER_DRAFT_RE = re.compile(r"^\s{0,4}Send or clear your message to answer\b", re.IGNORECASE)
 NUMBERED_OPTION_RE = re.compile(
     r"^\s*(?P<cursor>❯\s*)?(?P<number>[0-9]{1,2})\.\s+(?P<label>\S.*)$"
 )
@@ -139,14 +150,14 @@ def now_iso() -> str:
 
 def clean_lines(text: str) -> list[str]:
     text = ANSI_OSC_RE.sub("", text)
-    # Claude Code's empty composer begins with U+00A0 after `❯`.  Treat it as
-    # ordinary spacing before every parser sees the viewport; screen versions
-    # and Python's unicode whitespace handling must not change an empty prompt
-    # into a draft.
-    return [
-        ANSI_CSI_RE.sub("", line).replace("\u00a0", " ").rstrip("\r")
-        for line in text.splitlines()
-    ]
+    # U+00A0 is ordinary spacing except in the composer's prompt, which it identifies.
+    lines = []
+    for line in text.splitlines():
+        line = ANSI_CSI_RE.sub("", line).rstrip("\r")
+        prompt = COMPOSER_PROMPT_RE.match(line)
+        start = prompt.end() if prompt else 0
+        lines.append(line[:start] + line[start:].replace("\u00a0", " "))
+    return lines
 
 
 def is_border(line: str) -> bool:
@@ -179,7 +190,132 @@ def _dialog_prompt(lines: list[str], first_option: int) -> str:
     return " ".join(line.strip() for line in lines[index + 1 : end + 1]).strip()
 
 
+def numbered_rows(lines: list[str]) -> list[tuple[int, re.Match[str]]]:
+    return [(i, match) for i, line in enumerate(lines) if (match := NUMBERED_OPTION_RE.match(line))]
+
+
+def options_around(
+    rows: list[tuple[int, re.Match[str]]], position: int
+) -> list[tuple[int, re.Match[str]]]:
+    """The options 1, 2, 3... that contain rows[position], aligned in one column.
+
+    Numbered lines elsewhere (a sent message, the question, a description) are not options.
+    """
+    found = [rows[position]]
+    for step, candidates in ((-1, reversed(rows[:position])), (1, rows[position + 1:])):
+        edge = rows[position][1]
+        for row in candidates:
+            if step < 0 and int(edge["number"]) == 1:
+                break
+            if int(row[1]["number"]) == int(edge["number"]) + step and row[1].end("number") == edge.end("number"):
+                found.append(row)
+                edge = row[1]
+    return sorted(found, key=lambda row: row[0])
+
+
+def numbered_dialog(lines: list[str]) -> tuple[list[tuple[int, re.Match[str]]], int, int] | None:
+    """(options, row of the cursor, selected number) of the lowest numbered list with a cursor."""
+    rows = numbered_rows(lines)
+    rules = [i for i, line in enumerate(lines) if PLAIN_RULE_RE.match(line)]
+    for position in range(len(rows) - 1, -1, -1):
+        index, match = rows[position]
+        if not match["cursor"]:
+            continue
+        # A sent message is drawn as `❯ 1. ...` in column 0 too. It is above the dialog's top rule.
+        if lines[index].startswith("❯") and rules and index < rules[0]:
+            continue
+        return options_around(rows, position), index, int(match["number"])
+    return None
+
+
+def find_composer(lines: list[str]) -> tuple[int, int, int] | None:
+    """(rule above, prompt row, rule below) of the composer on screen."""
+    for index in range(len(lines) - 1, -1, -1):
+        if not COMPOSER_PROMPT_RE.match(lines[index]):
+            continue
+        before = next(
+            (pos for pos in range(index - 1, max(-1, index - 4), -1) if is_border(lines[pos])),
+            None,
+        )
+        # The text's own rules are indented like the rest of the text.
+        after = next(
+            (
+                pos
+                for pos in range(index + 1, len(lines))
+                if is_border(lines[pos]) and not lines[pos][0].isspace()
+            ),
+            None,
+        )
+        if before is not None and after is not None:
+            return before, index, after
+    return None
+
+
+def composer_text(lines: list[str], index: int, after: int) -> list[str]:
+    mark = "!" if lines[index].startswith("!") else ""
+    return [mark + lines[index][2:].strip()] + [
+        line.strip() for line in lines[index + 1 : after] if not re.match(r"^[─━]+\s*$", line)
+    ]
+
+
+def shows_composer_end(lines: list[str]) -> bool:
+    """A long text pushes the prompt off the top; its last rows, rule and mode footer stay."""
+    last = next((i for i in range(len(lines) - 1, -1, -1) if is_border(lines[i]) and not lines[i][0].isspace()), None)
+    return (
+        last is not None
+        and bool(PLAIN_RULE_RE.match(lines[last]))
+        and any(MODE_FOOTER_RE.match(line) for line in lines[last + 1 :])
+        and _open_dialog(lines[last + 1 :]) is None
+    )
+
+
+def _dialog_over_draft(lines: list[str]) -> dict[str, Any] | None:
+    """The dialog above a composer that holds text, given the rows above the composer's top rule."""
+    last = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip()), None)
+    rule = next((i for i, line in enumerate(lines) if PLAIN_RULE_RE.match(line)), None)
+    for index in range(len(lines) - 1, -1, -1):
+        if not DIALOG_OVER_DRAFT_RE.match(lines[index]):
+            continue
+        if index != last and (rule is None or rule > index):
+            continue  # quoted in the conversation
+        top = rule + 1 if rule is not None and rule < index else 0
+        rows = [row for row in numbered_rows(lines[:index]) if row[0] >= top]
+        options = options_around(rows, len(rows) - 1) if rows else []
+        checkboxes = any(CHECKBOX_OPTION_RE.match(line) for line in lines[top:index])
+        if len(options) < 2 and not checkboxes:
+            continue  # the hint alone is a quotation
+        return {
+            "kind": "choice",
+            "prompt": _dialog_prompt(lines, options[0][0]) if options else "",
+            "options": [
+                {"number": int(match["number"]), "label": match["label"].strip()} for _, match in options
+            ],
+            "selected": None,
+            "footer": lines[index].strip(),
+            "over_draft": True,
+        }
+    return None
+
+
 def parse_choice(lines: list[str]) -> dict[str, Any] | None:
+    """The dialog that waits for an answer.
+
+    This and find_composer are the one judgement of who receives the next key; sc cmd,
+    sc select, sc clear-draft and sc status all use it. Text inside the composer is never
+    a dialog, and a visible composer does not by itself mean that no dialog is open.
+    """
+    composer = find_composer(lines)
+    if composer:
+        before, index, after = composer
+        # A dialog leaves the composer on screen only while it holds text.
+        over = _dialog_over_draft(lines[:before]) if any(composer_text(lines, index, after)) else None
+        return over or _open_dialog(lines[after + 1 :])
+    if shows_composer_end(lines):
+        return None
+    return _open_dialog(lines)
+
+
+def _open_dialog(lines: list[str]) -> dict[str, Any] | None:
     for index, line in enumerate(lines):
         if not FEEDBACK_DRAFTS_FOOTER_RE.search(line):
             continue
@@ -197,13 +333,9 @@ def parse_choice(lines: list[str]) -> dict[str, Any] | None:
             "footer": line.strip(),
         }
 
-    numbered: list[tuple[int, re.Match[str]]] = []
     checkbox: list[tuple[int, re.Match[str]]] = []
     submit_indexes: list[int] = []
     for index, line in enumerate(lines):
-        match = NUMBERED_OPTION_RE.match(line)
-        if match:
-            numbered.append((index, match))
         check = CHECKBOX_OPTION_RE.match(line)
         if check:
             checkbox.append((index, check))
@@ -242,22 +374,17 @@ def parse_choice(lines: list[str]) -> dict[str, Any] | None:
                 "footer": footer,
             }
 
-    selected_rows = [(index, match) for index, match in numbered if match.group("cursor")]
-    if not selected_rows:
+    numbered = numbered_dialog(lines)
+    if not numbered:
         return None
-    selected_index, selected_match = selected_rows[-1]
-    local_numbered = [
-        (index, match)
-        for index, match in numbered
-        if abs(selected_index - index) <= 16
-    ]
-    if len(local_numbered) < 2:
+    rows, selected_index, selected = numbered
+    if len(rows) < 2:
         return None
-    first = local_numbered[0][0]
+    first = rows[0][0]
     footer_indexes, footer = _interaction_footer(lines, first)
     # A Markdown numbered list can occur in normal output.  Require the TUI cursor,
     # sibling options, and an interaction footer in the same visible region.
-    if not footer_indexes or max(footer_indexes) < selected_rows[0][0]:
+    if not footer_indexes or max(footer_indexes) < selected_index:
         return None
     if max(footer_indexes) - selected_index > 16:
         return None
@@ -266,7 +393,7 @@ def parse_choice(lines: list[str]) -> dict[str, Any] | None:
             "number": int(match.group("number")),
             "label": match.group("label").strip(),
         }
-        for _, match in local_numbered
+        for _, match in rows
     ]
     context = "\n".join(lines[max(0, first - 8) : max(footer_indexes) + 1]).lower()
     kind = "permission" if any(
@@ -282,61 +409,170 @@ def parse_choice(lines: list[str]) -> dict[str, Any] | None:
         "kind": kind,
         "prompt": _dialog_prompt(lines, first),
         "options": options,
-        "selected": int(selected_match.group("number")),
+        "selected": selected,
         "footer": footer,
     }
 
 
 def parse_input(lines: list[str]) -> dict[str, Any]:
-    for index in range(len(lines) - 1, -1, -1):
-        match = re.match(r"^\s*[❯>](.*)$", lines[index])
-        if not match:
-            continue
-        content_after_cursor = match.group(1)
-        if re.match(r"^\s*[0-9]{1,2}\.\s", content_after_cursor):
-            continue
-        if re.match(r"^\s*(?:Submit|送信|確定)\s*$", content_after_cursor, re.I):
-            continue
-        before = next(
-            (pos for pos in range(index - 1, max(-1, index - 4), -1) if is_border(lines[pos])),
-            None,
-        )
-        after = next(
-            (
-                pos
-                for pos in range(index + 1, min(len(lines), index + 2 + COMPOSER_BODY_MAX_LINES))
-                if is_border(lines[pos])
-            ),
-            None,
-        )
-        if before is None or after is None:
-            continue
-        first = re.sub(r"^\s*[❯>]\s?", "", lines[index], count=1).strip()
-        parts = [first]
-        parts.extend(
-            line.strip()
-            for line in lines[index + 1 : after]
-            if not BORDER_DEBRIS_RE.match(line)
-        )
-        actual = " ".join(part for part in parts if part).strip()
-        normalized = " ".join(actual.split())
-        if not normalized:
-            return {"state": "empty", "preview": "", "characters": 0}
-        if normalized in QUEUED_PLACEHOLDERS:
-            return {"state": "queued", "preview": normalized, "characters": 0}
-        preview = normalized[:240]
-        return {
-            "state": "draft",
-            "preview": preview,
-            "characters": len(normalized),
-            "truncated": len(normalized) > len(preview),
-            # GNU screen hardcopy exposes rendered characters but not their
-            # colour/rendition. Claude Code's dim prompt suggestion occupies
-            # this same composer position, so this read-only capture cannot
-            # distinguish it from a real draft.
-            "possible_prompt_suggestion": True,
-        }
-    return {"state": "unknown", "preview": "", "characters": None}
+    unknown = {"state": "unknown", "preview": "", "characters": None}
+    composer = find_composer(lines)
+    if not composer:
+        return unknown
+    _, index, after = composer
+    # Shell mode is somebody's command in progress, not a place for a message.
+    if lines[index].startswith("!") or after - index > 1 + COMPOSER_BODY_MAX_LINES:
+        return unknown
+    normalized = " ".join(" ".join(composer_text(lines, index, after)).split())
+    if not normalized:
+        return {"state": "empty", "preview": "", "characters": 0}
+    if normalized in QUEUED_PLACEHOLDERS:
+        return {"state": "queued", "preview": normalized, "characters": 0}
+    preview = normalized[:240]
+    return {
+        "state": "draft",
+        "preview": preview,
+        "characters": len(normalized),
+        "truncated": len(normalized) > len(preview),
+        # GNU screen hardcopy exposes rendered characters but not their
+        # colour/rendition. Claude Code's dim prompt suggestion occupies
+        # this same composer position, so this read-only capture cannot
+        # distinguish it from a real draft.
+        "possible_prompt_suggestion": True,
+    }
+
+
+def key_focus(lines: list[str]) -> str:
+    """Who receives the next key: composer, dialog or unknown."""
+    if parse_choice(lines):
+        return "dialog"
+    return "composer" if find_composer(lines) or shows_composer_end(lines) else "unknown"
+
+
+TRUST_QUESTION_RE = re.compile(
+    r"^\s*Trust this folder\?\s*$|Is this a project you created or one you trust\?"
+)
+TRUST_OPTION_RE = re.compile(
+    r"^\s*(?P<cursor>[❯>])?\s*(?:[12]\.\s*)?(?P<label>Yes, I trust this folder|No, exit)\s*$"
+)
+
+
+def trust_state(lines: list[str]) -> str:
+    """The folder trust prompt: YES (Yes is selected), UP or DOWN (the key that moves to Yes), or NONE.
+
+    The prompt takes the whole screen, so only the key hint stands below its two options. A
+    conversation that quotes the prompt has a composer or another dialog below it; without the
+    hint the screen may be half drawn, and that is no reason to answer.
+    """
+    rows = [line for line in lines if line.strip()]
+    if not rows or not re.match(r"\s*enter to confirm\b", rows.pop(), re.IGNORECASE):
+        return "NONE"
+    options = [TRUST_OPTION_RE.match(line) for line in rows[-2:]]
+    if len(options) < 2 or not all(options) or not any(map(TRUST_QUESTION_RE.search, rows[:-2])):
+        return "NONE"
+    yes = [option["label"].startswith("Yes") for option in options]
+    cursor = [bool(option["cursor"]) for option in options]
+    if sum(yes) != 1 or sum(cursor) != 1:
+        return "NONE"
+    if yes == cursor:
+        return "YES"
+    return "UP" if yes[0] else "DOWN"
+
+
+# "↑ 1 more", shown where options do not fit on the screen.
+MORE_ROWS_RE = re.compile(r"[↑↓] \d+ more\b")
+
+
+def select_state(lines: list[str]) -> str:
+    """What sc select sees: "<selected> <count> <digest>", NONE, DRAFT or UNREADABLE."""
+    if not any(line.strip() for line in lines):
+        return "UNREADABLE"
+    choice = parse_choice(lines)
+    if choice and choice.get("over_draft"):
+        return "DRAFT"  # keys go to the composer, not to the dialog
+    if not choice and key_focus(lines) == "composer":
+        return "NONE"
+    # The person named an option, so an unfamiliar key hint is no reason to refuse.
+    numbered = numbered_dialog(lines)
+    if not numbered:
+        # Half-drawn dialog, or a numbered list in the conversation while the composer is hidden.
+        return "UNREADABLE" if numbered_rows(lines) else "NONE"
+    rows, _, selected = numbered
+    top = max((i for i in range(rows[0][0]) if PLAIN_RULE_RE.match(lines[i])), default=0)
+    # Only what stands above the options identifies the dialog. The options scroll, and a preview
+    # beside them changes, while the selection moves.
+    head = [line.strip() for line in lines[top : rows[0][0]]]
+    body = "\n".join(line for line in head if line and not MORE_ROWS_RE.match(line))
+    digest = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{selected} {rows[-1][1]['number']} {digest}"
+
+
+# Claude Code collapses a long paste to "[Pasted text #1 +12 lines]", or keeps both ends as
+# "[...Truncated text #1 +12 lines...]". Whitespace is removed before matching.
+COLLAPSED_PASTE_RE = re.compile(
+    r"\[(?:Pastedtext#\d+(?:\+(\d+)lines?)?|\.\.\.Truncatedtext#\d+\+(\d+)lines\.\.\.)\]"
+)
+# The number in the display counts the line breaks of the hidden part (60 lines: "+59 lines").
+HIDDEN_LINES = r"(?:[^\n]*\n){%d}[^\n]*"
+# Footer or advert fragments drawn over the right edge of the text (2026-10-10, demo-3).
+COMPOSER_OVERLAY_RE = re.compile(r"\s*(?:←\s*[0-9]+\s+agents?\b.*|ad·.*|/rc\s*$)")
+
+
+def accounts_for(marks: list[re.Match[str]], actual: str, expected: str) -> bool:
+    """Whether the visible text and the collapsed lines (marks) make up exactly the expected text."""
+    parts: list[str] = []
+    hidden, end = None, 0
+    for mark in [*marks, None]:
+        shown = actual[end : mark.start() if mark else len(actual)]
+        if shown:
+            if hidden is not None:
+                parts.append(HIDDEN_LINES % hidden)
+                hidden = None
+            parts.append(r"\s*".join(map(re.escape, shown)))
+        if mark:
+            hidden = (hidden or 0) + int(mark[1] or mark[2] or 0)
+            end = mark.end()
+    if hidden is not None:
+        parts.append(HIDDEN_LINES % hidden)
+    return re.fullmatch(r"\s*".join(["", *parts, ""]), expected) is not None
+
+
+def compare_input(lines: list[str], expected: str, own_paste: str = "", record: bool = False) -> str:
+    """Compare the composer with the text sc cmd sent.
+
+    EMPTY / MATCH / NEAR (part of the text, or own_paste) / OTHER / UNKNOWN. While a dialog waits for
+    an answer: DIALOG when the composer is hidden, which means that it is empty; DIALOG_MATCH when it
+    is shown and holds exactly the text or own_paste; DIALOG_OTHER when it holds something else.
+    With record, a collapsed display that accounts for the whole text is returned as "COLLAPSED <display>".
+    """
+    dialog = parse_choice(lines)
+    composer = find_composer(lines)
+    if not composer:
+        return "DIALOG" if dialog else "UNKNOWN"
+    actual = "".join(COMPOSER_OVERLAY_RE.sub("", part) for part in composer_text(lines, *composer[1:]))
+    actual, expected_norm = "".join(actual.split()), "".join(expected.split())
+    marks = list(COLLAPSED_PASTE_RE.finditer(actual))
+    # A display without a number of lines says nothing about a text that is shorter than the display.
+    if record and marks and len(expected_norm) > sum(len(m.group()) for m in marks if not (m[1] or m[2])):
+        if accounts_for(marks, actual, expected):
+            return "COLLAPSED " + actual
+    if dialog:
+        return "DIALOG_MATCH" if actual and actual in (expected_norm, own_paste) else "DIALOG_OTHER"
+    if not actual:
+        return "EMPTY"
+    if actual == expected_norm:
+        return "MATCH"
+    if expected_norm and len(actual) >= min(8, len(expected_norm)) and actual in expected_norm:
+        return "NEAR"  # only part of a long text is visible
+    if any(m.group() not in expected_norm for m in marks):
+        # The hidden part cannot be compared, and somebody else's paste can look alike, so only
+        # the display recorded right after our own paste counts.
+        return "NEAR" if actual == own_paste else "OTHER"
+    if expected_norm and len(actual) >= 8:
+        # Fragments of an overlay may remain inside the text; accept 85% matching in order.
+        blocks = difflib.SequenceMatcher(None, actual, expected_norm, autojunk=False).get_matching_blocks()
+        return "NEAR" if sum(block.size for block in blocks) >= 0.85 * len(actual) else "OTHER"
+    return "OTHER"
 
 
 def parse_busy(lines: list[str]) -> dict[str, Any]:
@@ -968,6 +1204,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tui-choice-text", action="store_true")
     parser.add_argument("--tui-input-state", action="store_true")
     parser.add_argument("--tui-input-preview", action="store_true")
+    parser.add_argument("--tui-input-compare", action="store_true")
+    parser.add_argument("--tui-focus", action="store_true")
+    parser.add_argument("--tui-select", action="store_true")
+    parser.add_argument("--tui-trust", action="store_true")
     parser.add_argument("--pretty", action="store_true")
     args = parser.parse_args(argv)
 
@@ -980,7 +1220,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(agy_viewport(viewport)[0])
         return 0
-    if args.tui_busy or args.tui_choice_text or args.tui_input_state or args.tui_input_preview:
+    if any(value for key, value in vars(args).items() if key.startswith("tui_")):
         if not args.capture:
             parser.error("--capture is required for TUI-only queries")
         try:
@@ -989,6 +1229,20 @@ def main(argv: list[str] | None = None) -> int:
             # TUI-only callers use 0=matched, 1=clean, 2=observation error.
             # Keeping errors distinct prevents sc cmd/archive from failing open.
             return 2
+        if args.tui_input_compare:
+            print(compare_input(
+                clean_lines(viewport),
+                os.environ.get("WK_EXPECTED_INPUT", ""),
+                os.environ.get("WK_OWN_PASTE", ""),
+                bool(os.environ.get("WK_PASTE_RECORD")),
+            ))
+            return 0
+        for wanted, judge in (
+            (args.tui_focus, key_focus), (args.tui_select, select_state), (args.tui_trust, trust_state)
+        ):
+            if wanted:
+                print(judge(clean_lines(viewport)))
+                return 0
         ui = parse_viewport(viewport)
         if args.tui_busy:
             return 0 if ui["busy"]["active"] else 1

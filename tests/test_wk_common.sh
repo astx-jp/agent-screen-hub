@@ -3,7 +3,13 @@
 # created here are unique and always quit from cleanup, including on failure.
 set -euo pipefail
 # Hermetic: wk sessions export WK_* (WK_PROJECTS_CONF, WK_SCREEN, ...); never inherit them.
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do
+  # Keep only the sandbox driver's signed ps for child PID and argv lookups.
+  if [[ "$_v" == WK_VERIFY_PS && -n "${TMPDIR:-}" && "${WK_VERIFY_PS:-}" == "$TMPDIR/tools/ps" ]]; then
+    continue
+  fi
+  unset "$_v"
+done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -241,6 +247,18 @@ assert_eq "$(wk_archive_read_metadata "$archive_file" summary)" "目的: archive
 assert_eq "$(wk_archive_summary_prompt)" "この会話でこれまで行った作業を、再開時に読む前提で日本語10行以内に要約してください。含める項目: 目的/現在の状態/未完了・次の手順/関連ファイル。ツールは使わず、要約だけを返してください。"
 pass "archive metadata round-trips headers and summary first line"
 
+# Unit: 同じ名前の別会話を保存しても、前の会話の要約は previous/ に残る。
+wk_archive_write_metadata "$archive_file" "sample" "$good_dir" "sid-123" "$archive_last" "$archive_at" "updated"
+[ ! -e "${archive_file%/*}/previous" ] || fail "same conversation created a previous copy"
+wk_archive_write_metadata "$archive_file" "sample" "$good_dir" "sid-789" "$archive_last" "$archive_at" "newer"
+assert_eq "$(wk_archive_read_metadata "$archive_file" summary)" "newer"
+assert_eq "$(wk_archive_read_metadata "${archive_file%/*}/previous/sample-sid-123.md" summary)" "updated"
+printf 'name: sample\nsid: ../bad\n---\nbroken header\n' > "$archive_file"
+wk_archive_write_metadata "$archive_file" "sample" "$good_dir" "sid-789" "$archive_last" "$archive_at" "after broken"
+assert_eq "$(wk_archive_read_metadata "$archive_file" summary)" "after broken"
+assert_eq "$(wk_archive_read_metadata "${archive_file%/*}/previous/sample-unknown.md" summary)" "broken header"
+pass "archive keeps the summary of an earlier conversation with the same name"
+
 # Unit: 要約取得エラーは理由付きplaceholder本文として保存する。
 archive_failed_file="$TEST_TMP/archive/failed.md"
 wk_archive_write_metadata "$archive_failed_file" "failed" "$wrong_dir" "sid-456" "$archive_last" "$archive_at" "ignored" "wk cmd timeout"
@@ -281,6 +299,18 @@ printf 'old\n' > "$sid_reserved_dir/generations/${sid_reserved_base}-12.old.sid"
 assert_eq "$(HOME="$sid_reserved_home" wk_allocate_name "$sid_reserved_base")" "${sid_reserved_base}-8"
 assert_eq "$(HOME="$sid_reserved_home" wk_allocate_name "$sid_reserved_base" cc)" "${sid_reserved_base}-8_cc"
 pass "allocate names skip names registered in sid ledger (not generations/)"
+
+# Unit: 大小文字だけ違う台帳名(sc new が case-colliding で拒否する)は選ばない。
+sid_fold_home="$TEST_TMP/sid-fold-home"
+sid_fold_dir="$sid_fold_home/.local/share/wk-spawn/sid"
+mkdir -p "$sid_fold_dir"
+: > "$sid_fold_dir/SID-FOLD-${token}-1.sid"
+: > "$sid_fold_dir/SID-FOLD-${token}-2_QA.sid"
+assert_eq "$(HOME="$sid_fold_home" wk_allocate_name "sid-fold-${token}")" "sid-fold-${token}-2"
+assert_eq "$(HOME="$sid_fold_home" wk_allocate_name "sid-fold-${token}" cc)" "sid-fold-${token}-1_cc"
+: > "$sid_fold_dir/SID-FOLD-${token}-1_QA.sid"
+assert_eq "$(HOME="$sid_fold_home" wk_allocate_name "sid-fold-${token}" qa)" "sid-fold-${token}-3_qa"
+pass "allocate names skip ledger names that differ only in case"
 
 # [e] The allocation gate distinguishes an alive wk/rc screen, an orphaned
 # matching Claude (unknown), and a conclusively absent name.

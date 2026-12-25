@@ -48,6 +48,19 @@ From the cloned repository, enable the spawner:
 user, without sudo. The spawner handles detached job requests; it does not enable Claude Remote Control.
 An already running job is left alone.
 
+An existing spawner keeps running the code it started with. After updating sc (`git pull` or `brew upgrade`),
+restart it while no detached job or session launch is in progress; `--load-agent` does not restart a running job.
+Find the label, then restart that job:
+
+```sh
+launchctl list | grep spawner
+launchctl kickstart -k "gui/$(id -u)/<label>"
+```
+
+The label is normally `com.<user>.sc-spawner`. Named sessions that are already running are separate processes and
+continue. `FAIL bad-name` for a detached run means that the running spawner still needs this restart.
+For the system LaunchDaemon, use `sudo launchctl kickstart -k "system/<label>"`.
+
 #### CLI paths for background jobs
 
 The spawner uses a fixed PATH (`~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`),
@@ -98,9 +111,7 @@ python3 -m venv "$HOME/.local/share/sc/venv"
 ```
 
 Set `export WK_PYTHON3="$HOME/.local/share/sc/venv/bin/python"` in the configuration file you use
-(`~/.config/sc/sc.conf` by default).
-If you start sessions with the `sc-req` client, run `source "$HOME/.local/share/sc/venv/bin/activate"` in its
-calling shell so it finds the same environment's `python3` on PATH.
+(`~/.config/sc/sc.conf` by default). Both `sc` and the `sc-req` client use this setting.
 
 ## Run a task with sc run and sc result
 
@@ -122,12 +133,53 @@ For structured output, `--schema FILE` accepts a JSON Schema file. Gemini receiv
 
 ### Account selection and exit codes
 
-Completed runs can report `ok`, `error`, `timeout`, `limit`, or `interrupted`.
+Completed runs can report `ok`, `error`, `timeout`, `limit`, `interrupted`, or `verify_failed`.
 `sc run` uses the same account as the caller by inheriting `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. With `--detach`,
 it uses the default account. It has no account-selection option and does not use the account setting in `projects.conf`.
 
 `sc run` exits with 0 on success, 1 on failure or interruption, 3 on an admission limit, or 124 on timeout.
+
+With `--verify CMD`, sc runs the command in `--dir` after the agent succeeds. Verification requires macOS sandbox-exec and uses a read-only checkout, private HOME and TMPDIR, and a minimal environment. An ordinary nonzero exit sends the output tail to the same conversation for a fix. Verification stops without asking for a fix after a sandbox startup failure, a timeout, exit code 126 or 127 (command not executable or not found), or exit code 137 or 143 (process killed). Exit codes 126 and 127 mean that a tool is missing from the verification environment or that the change calls a command that does not exist. sc cannot tell which, so it reports both possibilities in `verify[].problem`. Codex and Gemini run read-only without `--auto`, so verification also stops there; add `--auto` to allow fixes. Claude and agy are asked for a fix either way, but without `--auto` they can edit only what your own settings allow. `--fix-rounds` accepts 0 through 2 (default 2). Each agent turn and verification has its own timeout. Check `verify[]` for exit codes, timeout flags, decisions and logs. Unsuccessful verification gives `status=verify_failed`. Detached verification requires a spawner that has been restarted since sc was updated to a version with `--verify`. `turn_usage[]` holds the usage of each agent turn and `usage_total` their sum. `verify_scratch` appears only when the temporary folder used for verification could not be removed. It holds the folder's path, and you can delete the folder once nothing is using it.
+
+The verification command cannot do the following. Most of these failures look like ordinary nonzero exits and can lead to a fix request, so choose a command that works within these limits.
+
+- Write outside HOME and TMPDIR. Both start empty for each attempt.
+- Read files outside `--dir`, other than system folders, `/opt/homebrew`, `/usr/local` and the repository's `.git`. Git's own files in it, including those of the original repository behind an `--auto` worktree, can be read but not changed. Worktrees and other files inside a bare repository's folder stay unreadable, though the names directly in that folder can be listed.
+- Use git on the repository when `--dir` is a subfolder of it, or when a worktree is stored inside one of Git's own folders, such as `worktrees/`. `verify[].git_unavailable` then gives the reason. If the command exits with 0 although a `git` that it found through PATH failed, verification does not pass and stops with `verify_failed`. Failures in a repository that the command itself created in TMPDIR do not count. sc decides this by the repository that git was told to use, including through `-C`, `--git-dir` and `GIT_DIR`. A failed `clone`, `fetch`, `pull`, `push`, `ls-remote`, `remote` or `submodule` with exit code 128 or higher always counts, because it can read another repository. `git pull` can exit with 1 when it cannot read a repository, and that failure does not count. A git called by its absolute path is not checked.
+- Use the network, including listening on localhost.
+- Run setuid programs such as `ps`.
+- Find tools outside the fixed PATH `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`. Tools installed through nvm and similar managers are not found.
+- With `--auto`, use untracked files such as `node_modules`, because they are not copied to the worktree.
+
+**Comparing agent-wk suites (trial)**. Use a trusted runner outside the candidate tree. Check the extracted base and its full commit ID, then run `tests/verify.sh --root DIR --record FILE --base REV` once. Choose a new file outside the candidate. A successful recording can include existing failures. Compare with `tests/verify.sh --root DIR --baseline FILE --base REV --report NEW_FILE` or add `--verify tests/verify.sh --verify-baseline FILE --verify-base REV --fix-rounds 0` to sc run. That exact command name selects the runner's pinned driver.
+
+Like `tests/run-all.sh`, the comparison covers `test_wk_*.sh` and `test_*.py`. Exit codes are 0 for a passing comparison, 1 for repair candidates and 2 for a hold. Missing baselines or tests, new skips, inconsistent retries and incompatible environments cause a hold. The suite requires working ps inside the sandbox and the Command Line Tools. The report and `verify[]` always list the test files that differ from the baseline in `changed_tests`, even when the comparison passes. Review those files, because a weakened test also passes.
+
+When the candidate contains `tests/test_wk_verify.py` or `tests/test_wk_run.py`, a change to any of these files always causes a hold, even if every test passes: `bin/sc`, `bin/sc-run.py`, `bin/sc-spawner.sh`, `bin/sc_verify.py`, `bin/sc-admission.py`, `bin/wk-common.sh`, `tests/verify.sh`. Changing either of those two test files stops the comparison before any test runs.
+
+There is no automatic unsandboxed retry. To permit repairs, use `--auto`, a positive fix limit and one `--verify-fix ID` per authorized test. Only unchanged tests that passed at base and then failed identically three times qualify.
+
 `sc result` exits with 0 only when every requested result is `ok`; otherwise it exits with 1, including while jobs run.
+
+### Notifications for waits and completed runs
+
+Notifications are off by default. To turn them on, set `WK_NOTIFY_EVENTS=1` in `~/.config/sc/sc.conf`.
+If you have no `sc.conf` and only the legacy `~/.config/wk/wk.conf`, you can set it there instead.
+
+- **Wait notifications** cover named Claude sessions only, such as those started with `sc new`. You are notified when
+  the session stops for a choice, a permission request, or requested input. Codex, agy, and Gemini sessions do not
+  send wait notifications. Check them with `sc status`.
+- **Completion notifications** are sent when `sc run` finishes, for every agent and with or without `--detach`.
+  They include the `sc result` command that retrieves the result.
+
+You are notified once while the same state continues, and again when the session enters a wait again.
+
+Notifications appear as macOS notifications. If your copy of `config/sc.conf.example` has `NOTIFY` and Slack
+settings, `NOTIFY` selects `slack`, `macos`, or `both`.
+
+To turn notifications off, set `WK_NOTIFY_EVENTS=0`. If you only delete the line, a running spawner or session can keep
+the earlier value and continue to notify. Failed deliveries are recorded in `~/.local/share/wk-spawn/notify.log`,
+or in `WK_SPAWN_BASE` if set.
 
 ### Check a direct run
 
@@ -241,10 +293,42 @@ sc restart review-1
 
 The explicit numbered name `review-1` is used as written. A base name such as `review` is automatically numbered.
 Claude Code, Antigravity, and Gemini sessions use GNU screen; Codex sessions use its native app-server daemon.
-`sc restart` resumes the conversation bound to that name within the same agent.
+`sc restart` resumes the conversation bound to that name within the same agent. A session started with `--auto`
+stays unattended only when sc can verify that it is still in its dedicated `--auto` worktree. Otherwise it
+restarts with normal permissions and prints a warning. A Codex session keeps the access you chose with
+`--sandbox`. If an older record does not show whether `--auto` or `--sandbox` granted full access, sc also
+restarts it with normal permissions and a warning. If Codex does not apply the requested access, for example
+because `sc attach` or a phone still has the conversation open, the restart fails and the record is unchanged.
+Close the other client and retry. `sc cmd` likewise refuses to send while the conversation has more access than
+the record.
 For a running screen session, `sc rename OLD NEW` moves its screen name and local records and sends
 Claude Code `/rename NEW`. The running process keeps its original environment. Restart the session under
 `NEW` to update its status reporting.
+
+`sc kill`, `sc killall`, and `sc suspend` never answer a permission prompt or a question in a Claude Code session.
+They send `/exit` only when the screen shows that keys go to the composer. Otherwise they leave the prompt unanswered,
+wait up to 12 seconds, and stop the process. A command that was waiting for permission does not run, and `sc restart`
+or `sc resume` continues the conversation from there. `sc archive --apply` skips a session that is waiting for a
+choice.
+
+In a Claude Code session, the only prompt that `sc new` and `sc cmd` answer with Yes for you is the folder trust prompt
+("Trust this folder?", or "Is this a project you created or one you trust?" in earlier versions). They answer only when
+the prompt itself is on screen, not when a conversation quotes it.
+
+In a Claude Code session, `sc cmd` presses Enter only while no selection dialog is on screen, and presses it again or
+erases its text only when the screen shows that the text is still in the composer. If a dialog opens before Enter,
+`sc cmd` erases its own text, leaves the dialog alone, and exits with an error. If it cannot tell what is on screen, it
+sends no keys, exits with an error, and may leave the text in the composer. Check the screen with `sc attach`.
+
+`sc select NAME NUMBER` answers the one dialog that is open: it moves the cursor with the arrow keys and presses Enter
+once, after the screen shows the cursor on that option. If the dialog changes to another one on the way, for example
+because somebody answered it in another client, it sends no more keys and exits with an error. If another dialog opens
+after the answer, it says so and does not answer it.
+While the composer holds unsent text, keys go to that text and not to the dialog, so `sc select`, `sc clear-draft`, and
+`sc cmd` send nothing and exit with an error. Send or erase the text with `sc attach` first. If a dialog opens over the
+text that `sc cmd` has just entered, `sc cmd` does not press Enter, and erases the text only when the composer still holds
+exactly that text. A collapsed display such as `[Pasted text #1 +59 lines]` counts as its own only when the visible text
+and the number of lines account for the whole message.
 
 `sc status` observes session state. An idle state or an elapsed `sc cmd --wait` is not proof that a task succeeded;
 check the response and deliverable. Use `sc run` / `sc result` when you need a completion result in JSON.
@@ -375,7 +459,23 @@ This check does not verify screen or socket access.
   `sc run codex` defaults to read-only; `--auto` uses workspace-write. `sc run gemini` defaults to plan mode and
   `--auto` uses yolo mode. `sc new --agent gemini` leaves the default approval mode to Gemini; `--auto` uses yolo.
   For Claude and Antigravity, `--auto` skips permission prompts.
-- Detached jobs require a compatible, running spawner. An older spawner can reject run requests.
+- `--auto` creates a new detached worktree beside the specified Git repository at its HEAD, and launches there. Uncommitted and untracked files are not copied. If creation fails, the agent is not launched. The worktree remains for the resulting work, and `sc run` includes its path as `worktree` in the result. When `sc run` ends, it removes the worktree if there are no uncommitted changes, no untracked files (including ignored ones), no new commits and no checked-out branch; `worktree` is then `null`. The worktree of an interactive session is not removed once the agent has started. A new `--auto` launch cannot resume an existing session or use `--add-dir`. This separates the working directory; it is not a sandbox restricting access to other paths. For a submodule, the worktree is created beside the outermost superproject. If the launch fails before the agent starts, sc removes the unused worktree, but keeps it if it contains changed, untracked or ignored files, new commits or a checked-out branch. In both cases sc keeps the worktree if any file is marked `skip-worktree` or `assume-unchanged` (including by sparse checkout), because Git does not report changes to such files. The same applies if the folder of an uninitialized submodule is not empty. sc also keeps it, and `worktree` stays in the result, if another `sc run` (queued, running or finished) or a queued or starting `sc new` was given a directory in it, or a session recorded by sc has its working directory or an `--add-dir` directory there, even if that session has ended. A session that `sc new` started but could not register counts too; if those records cannot be listed or read, or one names no directory, sc keeps the worktree. It is not removed later when that job finishes. sc also keeps it if the worktree's reflog was erased, because commits left behind can no longer be found. `sc new` stops a checkout, including its hooks, after 300 seconds; set `WK_AUTO_CHECKOUT_TIMEOUT_SEC` to change this.
+- Worktrees of interactive sessions, and `sc run` worktrees that contain work, are not removed when the work ends. Save the result, end the session, and then remove the worktree:
+
+  ```sh
+  git -C /path/to/repo worktree list
+  git -C /path/to/repo-wk-auto-ID status
+  git -C /path/to/repo-wk-auto-ID switch -c my-result
+  git -C /path/to/repo-wk-auto-ID add FILE
+  git -C /path/to/repo-wk-auto-ID commit
+  git -C /path/to/repo worktree remove /path/to/repo-wk-auto-ID
+  ```
+
+  The branch and its commits remain in the original repository. Without a branch, commits made in the detached
+  worktree can be lost. `git worktree remove` refuses modified or untracked files, but deletes ignored files.
+  Add `--force` only to discard the remaining changes.
+- Detached jobs require a compatible, running spawner. An older spawner can reject run requests;
+  restart it after updating sc.
 - Prompts, raw output, errors, and results are stored under `~/.local/share/wk-spawn/runs/`.
   Local storage does not prevent the vendor CLI from sending task data to its service.
 

@@ -139,7 +139,8 @@ esac
 
     def test_review_empty_native_state_dirs_ignore_workspace_json(self):
         (self.home / 'package.json').write_text('{}')
-        env = dict(self.env, WK_CODEX_STATE_DIR='', WK_GEMINI_STATE_DIR='')
+        env = dict(self.env, WK_CODEX_STATE_DIR='', WK_GEMINI_STATE_DIR='',
+                   WK_TMP_DIR=str(self.home / 'scratch'))
         result = subprocess.run(['bash', str(ROOT / 'bin/sc'), 'status'], cwd=self.home, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -530,7 +531,8 @@ esac
     def test_liveness_scan_batches_ps(self):
         bindir = self.home / 'bin'; bindir.mkdir()
         ps = bindir / 'ps'
-        ps.write_text('#!/bin/sh\necho call >> "$HOME/ps-calls"\nexec /bin/ps "$@"\n')
+        real_ps = shlex.quote(os.environ.get('WK_VERIFY_PS') or '/bin/ps')
+        ps.write_text(f'#!/bin/sh\necho call >> "$HOME/ps-calls"\nexec {real_ps} "$@"\n')
         ps.chmod(0o700)
         self.env.update(PATH=str(bindir) + ':' + os.environ['PATH'], WK_MAX_ACTIVE_GLOBAL='0')
         self.base.mkdir(parents=True)

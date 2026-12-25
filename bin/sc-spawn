@@ -77,15 +77,19 @@ if "$SCREEN" -ls 2>/dev/null | grep -q "\.wk-$name[[:space:]]"; then
 fi
 
 CONTEXT_FILE="$SPAWN_TMP/$LABEL-$$-$RANDOM.ctx"
+CHECKOUT_DONE="$CONTEXT_FILE.checkout"
+JOB_DONE="$CONTEXT_FILE.done"
+WAITER="$CONTEXT_FILE.waiter"
 wk_caller_context --file "$CONTEXT_FILE" || { echo "sc-spawn: cannot save caller context" >&2; exit 1; }
+: > "$WAITER" || exit 1
 
 # Quote each shell argument and escape XML separately; launchd passes the
 # resulting command as one argument to bash.
 quote_shell() { printf '%q' "$1"; }
 xml_escape() { printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g'; }
-cmd="WK_SPAWN_CONTEXT_FILE=$(quote_shell "$CONTEXT_FILE") $(quote_shell "$WK") new $(quote_shell "$name")"
+cmd="WK_SPAWN_CONTEXT_FILE=$(quote_shell "$CONTEXT_FILE") WK_SPAWN_CHECKOUT_DONE=$(quote_shell "$CHECKOUT_DONE") $(quote_shell "$WK") new $(quote_shell "$name")"
 for arg in "${forward_args[@]}"; do cmd="$cmd $(quote_shell "$arg")"; done
-cmd="$cmd; rc=\$?; rm -f $(quote_shell "$CONTEXT_FILE"); if [ \"\$rc\" -eq 0 ]; then status=SID-REGISTERED; else status=SID-REGISTRATION-FAILED; fi; printf '[%s] source=sc-spawn name=%s status=%s exit=%s detail-log=%s\\n' \"\$(date '+%F %T')\" $(quote_shell "$name") \"\$status\" \"\$rc\" $(quote_shell "$LOG") >> $(quote_shell "$SPAWNER_LOG"); $(quote_shell "$LAUNCHCTL_BIN") bootout $(quote_shell "gui/$UID_/$LABEL"); exit \"\$rc\""
+cmd="$cmd; rc=\$?; if [ -e $(quote_shell "$WAITER") ]; then : > $(quote_shell "$JOB_DONE"); fi; rm -f $(quote_shell "$CONTEXT_FILE"); if [ \"\$rc\" -eq 0 ]; then status=SID-REGISTERED; else status=SID-REGISTRATION-FAILED; fi; printf '[%s] source=sc-spawn name=%s status=%s exit=%s detail-log=%s\\n' \"\$(date '+%F %T')\" $(quote_shell "$name") \"\$status\" \"\$rc\" $(quote_shell "$LOG") >> $(quote_shell "$SPAWNER_LOG"); $(quote_shell "$LAUNCHCTL_BIN") bootout $(quote_shell "gui/$UID_/$LABEL"); exit \"\$rc\""
 cmd_xml=$(xml_escape "$cmd")
 home_xml=$(xml_escape "$HOME")
 log_xml=$(xml_escape "$LOG")
@@ -119,12 +123,26 @@ PLIST
 
 rm -f "$LOG"
 "$LAUNCHCTL_BIN" bootout "gui/$UID_/$LABEL" 2>/dev/null
-"$LAUNCHCTL_BIN" bootstrap "gui/$UID_" "$PL" || { rm -f "$CONTEXT_FILE"; echo "bootstrap failed"; exit 1; }
+"$LAUNCHCTL_BIN" bootstrap "gui/$UID_" "$PL" || { rm -f "$CONTEXT_FILE" "$WAITER"; echo "bootstrap failed"; exit 1; }
 
-# screen が立つまで待つ（最大8秒）
+# Checkout has a separate bounded phase; start the screen timeout only afterwards.
 ok=""
-for _ in $(seq 1 16); do
+checkout_deadline=$((SECONDS + 300))
+screen_deadline=0
+auto_requested=""
+for arg in "${extra_args[@]+${extra_args[@]}}"; do
+  [ "$arg" != --auto ] || auto_requested=1
+done
+[ -n "$auto_requested" ] || screen_deadline=$((SECONDS + 8))
+while :; do
   if "$SCREEN" -ls 2>/dev/null | grep -q "\.wk-$name[[:space:]]"; then ok=1; break; fi
+  [ ! -e "$JOB_DONE" ] || break
+  if [ -e "$CHECKOUT_DONE" ] || [ "$screen_deadline" -ne 0 ]; then
+    [ "$screen_deadline" -ne 0 ] || screen_deadline=$((SECONDS + 8))
+    [ "$SECONDS" -lt "$screen_deadline" ] || break
+  else
+    [ "$SECONDS" -lt "$checkout_deadline" ] || break
+  fi
   sleep 0.5
 done
 
@@ -133,6 +151,7 @@ done
 [ -z "$ok" ] && "$LAUNCHCTL_BIN" bootout "gui/$UID_/$LABEL" 2>/dev/null
 [ -n "$ok" ] || rm -f "$CONTEXT_FILE"
 rm -f "$PL"
+rm -f "$WAITER" "$CHECKOUT_DONE" "$JOB_DONE"
 
 if [ -n "$ok" ]; then
   echo "screen started: wk-$name (via launchd; sid registration pending, see $SPAWNER_LOG)"

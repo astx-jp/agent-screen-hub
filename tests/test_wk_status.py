@@ -161,13 +161,140 @@ class UiParsingTests(unittest.TestCase):
         self.assertEqual("unknown", ui["input"]["state"])
 
 
+class RecordedScreenTests(unittest.TestCase):
+    """Real Claude Code 2.1.358 screens (old-*: 2.1.258): who gets the next key, and what is selected."""
+
+    # name: (key_focus, input state, select_state without the digest)
+    EXPECTED = {
+        "empty-auto": ("composer", "empty", "NONE"),
+        "empty-manual": ("composer", "empty", "NONE"),
+        "empty-plan": ("composer", "empty", "NONE"),
+        "one-line": ("composer", "draft", "NONE"),
+        "numbered-line": ("composer", "draft", "NONE"),
+        "numbered-quoting-hints": ("composer", "draft", "NONE"),
+        "numbered-manual-mode": ("composer", "draft", "NONE"),
+        "old-numbered-draft": ("composer", "draft", "NONE"),
+        "collapsed-paste": ("composer", "draft", "NONE"),
+        "long-text-tail": ("composer", "unknown", "NONE"),
+        "sent-numbered": ("composer", "empty", "NONE"),
+        "slash-menu": ("composer", "draft", "NONE"),
+        "shell-mode": ("composer", "unknown", "NONE"),
+        "permission-below-numbered-message": ("dialog", "unknown", "1 4"),
+        "permission-option-2": ("dialog", "unknown", "2 4"),
+        "next-permission": ("dialog", "unknown", "1 4"),
+        "question-below-numbered-message": ("dialog", "unknown", "1 4"),
+        "question-option-2": ("dialog", "unknown", "2 4"),
+        "old-permission": ("dialog", "unknown", "1 3"),
+        "old-ask": ("dialog", "unknown", "1 4"),
+        "permission-over-draft": ("dialog", "draft", "DRAFT"),
+        "permission-over-numbered-draft": ("dialog", "draft", "DRAFT"),
+        "question-over-draft": ("dialog", "draft", "DRAFT"),
+        "trust": ("unknown", "unknown", "NONE"),
+        "question-scrolled-2": ("dialog", "unknown", "2 2"),
+        "question-scrolled-3": ("dialog", "unknown", "3 3"),
+        "old-preview-1": ("dialog", "unknown", "1 3"),
+        "old-preview-2": ("dialog", "unknown", "2 3"),
+    }
+
+    @staticmethod
+    def lines(name):
+        return wk_status.clean_lines((ROOT / "tests/fixtures/screens" / f"{name}.txt").read_text(encoding="utf-8"))
+
+    def test_recorded_screens(self) -> None:
+        for name, expected in self.EXPECTED.items():
+            with self.subTest(name=name):
+                lines = self.lines(name)
+                selection = " ".join(wk_status.select_state(lines).split()[:2])
+                self.assertEqual(
+                    expected, (wk_status.key_focus(lines), wk_status.parse_input(lines)["state"], selection)
+                )
+
+    def test_every_recorded_screen_is_checked(self) -> None:
+        self.assertEqual(set(self.EXPECTED), {p.stem for p in (ROOT / "tests/fixtures/screens").glob("*.txt")})
+
+    def test_trust_prompt(self) -> None:
+        for name in self.EXPECTED:
+            with self.subTest(name=name):
+                self.assertEqual("DOWN" if name == "trust" else "NONE", wk_status.trust_state(self.lines(name)))
+        trust = self.lines("trust")
+        yes = [line.replace("❯ No", "  No").replace("   Yes", " ❯ Yes") for line in trust]
+        self.assertEqual("YES", wk_status.trust_state(yes))
+        self.assertEqual("NONE", wk_status.trust_state([line.replace("❯", " ") for line in trust]))
+        # A conversation that quotes the prompt, before the composer below it is drawn.
+        quoted = [line for line in yes if "enter to confirm" not in line]
+        self.assertEqual("NONE", wk_status.trust_state(quoted))
+        for screen in ("empty-auto", "permission-below-numbered-message", "long-text-tail"):
+            with self.subTest(quoted_above=screen):
+                self.assertEqual("NONE", wk_status.trust_state([*yes, *self.lines(screen)]))
+
+    def test_earlier_trust_prompt(self) -> None:
+        question = " Quick safety check: Is this a project you created or one you trust? (Like your"
+        for options, expected in (
+            ((" ❯ 1. Yes, I trust this folder", "   2. No, exit"), "YES"),
+            (("   1. Yes, I trust this folder", " ❯ 2. No, exit"), "UP"),
+            ((" ❯ Yes, I trust this folder", "   No, exit"), "YES"),
+            ((" ❯ No, exit", "   Yes, I trust this folder"), "DOWN"),
+        ):
+            with self.subTest(expected=expected):
+                lines = [question, " own code)", "", *options, "", " Enter to confirm · Esc to cancel"]
+                self.assertEqual(expected, wk_status.trust_state(lines))
+
+    def test_options_come_from_the_dialog_only(self) -> None:
+        for name, labels in {
+            "question-below-numbered-message": ["赤", "青", "緑", "Type something else"],
+            "question-over-draft": ["赤", "青", "Type something else"],
+            "old-ask": ["赤", "青", "Type something.", "Chat about this"],
+        }.items():
+            with self.subTest(name=name):
+                choice = wk_status.parse_choice(self.lines(name))
+                self.assertEqual(labels, [option["label"] for option in choice["options"]])
+
+    def test_half_drawn_dialog_below_a_numbered_message_is_unreadable(self) -> None:
+        for name in ("permission-below-numbered-message", "old-ask"):
+            lines = self.lines(name)
+            row = max(i for i, line in enumerate(lines) if "❯" in line)
+            lines[row] = lines[row].replace("❯", " ")
+            with self.subTest(name=name):
+                self.assertEqual("UNREADABLE", wk_status.select_state(lines))
+                self.assertEqual("unknown", wk_status.key_focus(lines))
+
+    def test_digest_tells_the_next_dialog_from_the_same_one(self) -> None:
+        def digest(name):
+            return wk_status.select_state(self.lines(name)).split()[2]
+        self.assertEqual(digest("question-below-numbered-message"), digest("question-option-2"))
+        # Moving the selection scrolls the options or changes the preview beside them.
+        self.assertEqual(digest("question-scrolled-3"), digest("question-scrolled-2"))
+        self.assertEqual(digest("old-preview-1"), digest("old-preview-2"))
+        self.assertNotEqual(digest("permission-below-numbered-message"), digest("next-permission"))
+
+    def test_hint_above_the_composer_needs_a_draft_and_options(self) -> None:
+        hint = "  Send or clear your message to answer · ctrl+s to stash"
+        options = ["─" * 80, " Do you want to proceed?", "   1. Yes", "   2. No", ""]
+        cases = {
+            "hint, empty": ([hint], "empty-auto", False),
+            "hint, draft": ([hint], "one-line", False),
+            "options, empty": ([*options, hint], "empty-auto", False),
+            "options, draft": ([*options, hint], "one-line", True),
+            "options scrolled past the rule, draft": ([*options[2:], hint], "one-line", True),
+        }
+        for label, (above, screen, dialog) in cases.items():
+            with self.subTest(label):
+                lines = self.lines(screen)
+                lines = ["⏺ It says:", *above, "", *lines[wk_status.find_composer(lines)[0]:]]
+                self.assertEqual(dialog, wk_status.parse_choice(lines) is not None)
+                self.assertEqual("dialog" if dialog else "composer", wk_status.key_focus(lines))
+
+    def test_quoted_hint_of_a_dialog_over_a_draft_is_not_a_dialog(self) -> None:
+        lines = ["⏺ It says:", "  Send or clear your message to answer · ctrl+s to stash", "  Then answer it."]
+        self.assertEqual("composer", wk_status.key_focus(lines + self.lines("empty-auto")[8:]))
+
+
 class HookStateReadTests(unittest.TestCase):
     def test_directory_path_swap_after_verification_cannot_redirect_state_read(self) -> None:
         """The state file is opened relative to the already-verified directory FD."""
-        # ROOT is a physical workspace path; macOS's default temporary root may
-        # itself be a compatibility symlink (/var -> /private/var).
-        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
-            root = Path(temporary)
+        # Resolve macOS aliases (e.g. /var) before introducing the test symlink.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve(strict=True)
             state_dir = root / "status"
             session_dir = state_dir / "session"
             displaced = root / "verified-status"
@@ -213,8 +340,8 @@ class HookStateReadTests(unittest.TestCase):
 
     def test_replaced_session_component_is_refused(self) -> None:
         """A replaced directory below the verified base is never traversed."""
-        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve(strict=True)
             state_dir = root / "status"
             session_dir = state_dir / "session"
             attacker_dir = root / "attacker"

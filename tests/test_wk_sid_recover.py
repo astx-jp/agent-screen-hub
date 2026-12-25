@@ -89,7 +89,7 @@ pkill() {
 ''')
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("WK_", "CLAUDE_", "TEST_"))
-                    and key not in ("BASH_ENV", "SCREENDIR")}
+                    and key not in ("BASH_ENV", "SCREENDIR", "SC_CONF_FILE")}
         self.env.update({
             "HOME": str(self.home), "WK_SCREEN": str(self.screen),
             "WK_CONF_DIR": str(self.conf),
@@ -187,6 +187,41 @@ pkill() {
         self.assertIn("他名に登録済み: other-1", result.stdout)
         self.assertFalse(self.pointer.exists())
         self.assertEqual(owner.read_text(), old)
+
+    def live_state(self, sid, launch="100-1-1", running="100-1-1", **fields):
+        path = self.home / ".local/share/wk-spawn/status" / self.name / "state.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"session_id": sid, "launch_id": launch, **fields}))
+        # The screen server keeps the launch command line, as sc new passed it.
+        ps = self.base / "ps"
+        assignment = f"WK_LAUNCH_ID={running} " if running else ""
+        ps.write_text('#!/bin/bash\n[ "$*" = "-ww -p 4242 -o command=" ] || exit 1\n'
+                      f"echo \"SCREEN -U -dmS wk-{self.name} bash -lc cd '/x' && exec env -u A "
+                      f"{assignment}'claude' --name '{self.name}'\"\n")
+        ps.chmod(0o700)
+        self.env["WK_VERIFY_PS"] = str(ps)
+
+    def test_title_match_differs_from_live_conversation_refuses(self):
+        self.live_state(OTHER_SID)
+        result = self.run_recover(success=False)
+        self.assertIn(OTHER_SID, result.stdout)
+        self.assertFalse(self.pointer.exists())
+        self.assertFalse((self.sid_dir / "generations").exists())
+
+    def test_snapshot_of_an_earlier_launch_does_not_stop_recovery(self):
+        self.live_state(OTHER_SID, launch="90-1-1", phase="ended", cwd="/elsewhere")
+        self.run_recover()
+        self.assert_binding()
+
+    def test_snapshot_does_not_stop_recovery_of_a_launch_without_hooks(self):
+        self.live_state(OTHER_SID, running="", phase="ended")
+        self.run_recover()
+        self.assert_binding()
+
+    def test_title_match_same_as_live_conversation_recovers(self):
+        self.live_state(SID)
+        self.run_recover()
+        self.assert_binding()
 
     def test_legacy_record_refuses_and_stays_byte_identical(self):
         old = SID + "\t" + CWD + "\n"

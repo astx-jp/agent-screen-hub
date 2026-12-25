@@ -1,7 +1,7 @@
 ⏺ I finished the previous task.
 
 ────────────────────────────────────────────────────────────────── project-b-8 ─
-❯ hello
+❯ hello
 ##garbled-border-row-does-not-match##
 line below composer 01
 line below composer 02

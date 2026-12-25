@@ -3,6 +3,8 @@
 # session ends (e.g. a concurrent /exit) right after its clearing keystrokes
 # are sent; the goal ("no problematic draft left behind") is already met.
 set -euo pipefail
+# Never source the caller's sc.conf: it can replace the fake screen with the real one.
+unset SC_CONF_FILE WK_CONF_DIR
 
 # See test_wk_force.sh for why this must be neutralized: a wk-managed session
 # (this script may itself be running inside one) can already export
@@ -13,6 +15,7 @@ WK_PROJECTS_CONF=""
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/wk-cleardraft-ended.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT INT TERM
+export WK_TMP_DIR="$TMP/wk"
 
 HOME_DIR="$TMP/home"
 PROJECT="$TMP/project"
@@ -47,8 +50,8 @@ case "$action" in
     [ "$(<"$FAKE_STATE")" != "ended" ] || exit 1
     output="${!#}"
     case "$(<"$FAKE_STATE")" in
-      draft) printf '──── test ────\n❯ a draft to clear\n────────────────\n' > "$output" ;;
-      empty) printf '──── test ────\n❯ \n────────────────\n' > "$output" ;;
+      draft) printf '──── test ────\n❯\302\240a draft to clear\n────────────────\n' > "$output" ;;
+      empty) printf '──── test ────\n❯\302\240\n────────────────\n' > "$output" ;;
     esac
     ;;
   stuff)

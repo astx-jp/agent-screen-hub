@@ -13,8 +13,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
+import subprocess
 import sys
 from typing import Any
 
@@ -347,6 +349,36 @@ def _write_state_atomically(directory_fd: int, name: str, state: dict[str, Any])
         raise
 
 
+def current_notification_name() -> str:
+    """Resolve the live screen by its inherited PID, including after rename."""
+    sty = os.environ.get("STY", "")
+    if not sty:
+        return ""
+    match = re.fullmatch(r"([0-9]+)\..+", sty)
+    if not match:
+        return ""
+    try:
+        result = subprocess.run(
+            [os.environ.get("WK_SCREEN") or "screen", "-ls"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    names = re.findall(r"(?m)^\s*" + re.escape(match.group(1)) + r"\.(?:wk-|rc-)([A-Za-z0-9._-]+)\s", result.stdout)
+    return names[0] if len(names) == 1 else ""
+
+
+def notify_wait(phase: str) -> None:
+    name = current_notification_name()
+    if name:
+        subprocess.run(
+            ["/bin/bash", str(Path(__file__).resolve().parent.parent / "bin/wk-notify-event.sh"),
+             f"{name}: {phase} — sc attach {name}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+
 def update_state(payload: dict[str, Any], state_file: Path) -> None:
     # Hooks for subagents share the project settings.  They must not overwrite the
     # main screen session's state.
@@ -361,9 +393,24 @@ def update_state(payload: dict[str, Any], state_file: Path) -> None:
         )
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            state = transition(payload, _read_previous_state(directory_fd, state_file.name))
+            previous = _read_previous_state(directory_fd, state_file.name)
+            state = transition(payload, previous)
             if state is not None:
                 _write_state_atomically(directory_fd, state_file.name, state)
+                if (state.get("phase") in {"waiting_choice", "waiting_permission", "waiting_input"}
+                        and state.get("phase") != previous.get("phase")
+                        # AskUserQuestion also raises these events for the same wait.
+                        and not (previous.get("phase") == "waiting_choice"
+                                 and (payload.get("tool_name") == "AskUserQuestion"
+                                      or payload.get("notification_type") == "permission_prompt"))
+                        and state.get("wk_session_name")):
+                    try:
+                        subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                                          "--notify-wait", state["phase"]],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                    except OSError:
+                        pass
         finally:
             os.close(lock_fd)
     finally:
@@ -395,6 +442,12 @@ def record_lineage(payload: dict) -> None:
 
 
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--notify-wait":
+        try:
+            notify_wait(sys.argv[2])
+        except OSError:
+            pass
+        return 0
     if len(sys.argv) == 3 and sys.argv[1] == "--ensure-state-file":
         try:
             directory_fd = _open_session_state_dir(Path(sys.argv[2]), create=True)

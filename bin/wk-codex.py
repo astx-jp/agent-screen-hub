@@ -9,12 +9,14 @@ import datetime
 import fcntl
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,70 @@ PASS = 75
 ROOT = Path(__file__).resolve().parent
 BASE = Path(os.environ.get('WK_CODEX_STATE_DIR', str(Path.home() / '.local/share/wk-spawn/codex')))
 NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]*\Z')
+
+
+def auto_worktree_module():
+    spec = importlib.util.spec_from_file_location('wk_auto_worktree', ROOT / 'wk_auto_worktree.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def create_auto_worktree(cwd, validate=None):
+    module = auto_worktree_module()
+    # The checkout runs in its own session, so a closed terminal reaches only this process.
+    # interrupt() also changes SIGINT, which already raises KeyboardInterrupt here.
+    old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if old[signum] != signal.SIG_IGN:  # keep nohup working
+                signal.signal(signum, module.interrupt)
+        return module.create(cwd, validate, module.checkout_limit())
+    finally:
+        for signum, handler in old.items():
+            signal.signal(signum, handler)
+
+
+def dedicated_auto_worktree(cwd):
+    """Whether sc restart may keep unattended permissions in this directory."""
+    try:
+        auto_worktree_module().dedicated(cwd)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+class UnusedCheckout:
+    """Record the launch directory until the session is registered, and remove the --auto worktree
+    when the launch ends before an agent can use it."""
+    def __init__(self, admission, rejected, name, cwd):
+        self.admission, self.rejected, self.name, self.cwd = admission, rejected, name, cwd
+        self.source = self.path = None
+        self.started = False
+
+    def create(self, cwd, validate=None):
+        self.source, self.path = cwd, create_auto_worktree(cwd, validate)
+        auto_worktree_module().record_launch(self.name, self.path)
+        return self.path
+
+    def __enter__(self):
+        auto_worktree_module().record_launch(self.name, self.cwd)
+        return self
+
+    def __exit__(self, typ, value, tb):
+        unused = typ and not self.started and (not self.admission.attempted or issubclass(typ, self.rejected))
+        if not typ or unused:
+            auto_worktree_module().launching_file(self.name).unlink(missing_ok=True)
+        if unused and self.path:
+            try:
+                auto_worktree_module().remove(self.source, self.path)
+            except (OSError, ValueError) as exc:
+                print(f'NOTE: --auto worktree was left in place: {self.path}: {exc}', file=sys.stderr)
+        return False
+
+
+class RPCError(ValueError):
+    """The daemon answered the request with an error."""
 
 
 class AdmissionError(ValueError):
@@ -78,6 +144,13 @@ def child_config(child):
     clean = {'WK_SPAWN_REQUEST_ID': '', 'WK_SPAWN_CONTEXT_FILE': '', 'WK_RESTART_NAME': ''}
     clean.update(child)
     return {'shell_environment_policy.set.' + key: value for key, value in clean.items()}
+
+
+def protect_auto_env(config, cwd):
+    excluded = []
+    for layer in user_config_layers(cwd) or []:
+        excluded.extend(layer.get('shell_environment_policy', {}).get('exclude', []))
+    config['shell_environment_policy.exclude'] = list(dict.fromkeys(excluded + list(auto_worktree_module().GIT_OVERRIDES)))
 
 
 def validate_name(name):
@@ -326,14 +399,19 @@ class RPC:
                 raise ValueError('Codex daemon start failed: ' + result.stderr.strip())
         home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
         sock = os.environ.get('WK_CODEX_SOCKET', str(home / 'app-server-control/app-server-control.sock'))
-        # max_size=None: thread/resume returns the whole history in one frame, which grows without
-        # bound (3.2MB seen) and overran websockets' 1MiB default (close 1009). The peer is the
-        # local codex daemon over a user-owned unix socket, so no cap is needed.
-        self.ws = unix_connect(sock, open_timeout=10, max_size=None)
-        self.seq = 0
-        self.call('initialize', {'clientInfo': {'name': 'wk', 'version': '1.0'},
-                                'capabilities': {'experimentalApi': True}})
-        self.ws.send(json.dumps({'method': 'initialized', 'params': {}}))
+        self._stack = contextlib.ExitStack()
+        try:
+            # max_size=None: thread/resume returns the whole history in one frame, which grows without
+            # bound (3.2MB seen) and overran websockets' 1MiB default (close 1009). The peer is the
+            # local codex daemon over a user-owned unix socket, so no cap is needed.
+            self.ws = self._stack.enter_context(unix_connect(sock, open_timeout=10, max_size=None))
+            self.seq = 0
+            self.call('initialize', {'clientInfo': {'name': 'wk', 'version': '1.0'},
+                                    'capabilities': {'experimentalApi': True}})
+            self.ws.send(json.dumps({'method': 'initialized', 'params': {}}))
+        except BaseException:
+            self._stack.close()
+            raise
 
     def call(self, method, params):
         self.seq += 1
@@ -346,7 +424,7 @@ class RPC:
             msg = json.loads(self.ws.recv(timeout=max(.01, deadline - time.monotonic())))
             if msg.get('id') == request_id and 'method' not in msg:
                 if 'error' in msg:
-                    raise ValueError(f"{method}: {msg['error'].get('message', msg['error'])}")
+                    raise RPCError(f"{method}: {msg['error'].get('message', msg['error'])}")
                 return msg['result']
             # No implicit approval or fabricated user input in a headless client.
             if 'id' in msg and 'method' in msg:
@@ -354,7 +432,7 @@ class RPC:
                     'code': -32601, 'message': 'Use sc attach for interactive requests'}}))
 
     def close(self):
-        self.ws.close()
+        self._stack.close()
 
     def __enter__(self):
         return self
@@ -368,6 +446,35 @@ def read(rpc, record, turns=False):
     if Path(t['cwd']).resolve() != Path(record['cwd']).resolve():
         raise ValueError('Codex cwd differs from registered binding; refusing')
     return t
+
+
+class SandboxNotApplied(ValueError):
+    """Codex resumed the thread but kept a different sandbox."""
+
+
+SANDBOX_TYPES = {'read-only': 'readOnly', 'workspace-write': 'workspaceWrite',
+                 'danger-full-access': 'dangerFullAccess'}
+
+
+def refuse_wider_sandbox(resumed, record):
+    """Refuse to send when another client has given the loaded thread more access than the record."""
+    order = list(SANDBOX_TYPES.values())
+    actual = (resumed.get('sandbox') or {}).get('type')
+    if actual not in order or order.index(actual) > order.index(SANDBOX_TYPES[record['sandbox']]):
+        raise ValueError(f"Codex reports sandbox {actual or 'unknown'} but this session is registered with "
+                         f"{record['sandbox']}; message was not sent. Another client may have this thread open "
+                         'with other permissions: change them back or close it (sc attach, phone) and retry')
+
+
+def resume_thread(rpc, params):
+    """Resume and confirm the sandbox. Codex ignores overrides while another client has the thread loaded."""
+    result = rpc.call('thread/resume', params)
+    actual = (result.get('sandbox') or {}).get('type')
+    if actual != SANDBOX_TYPES[params['sandbox']]:
+        raise SandboxNotApplied(f"Codex reports sandbox {actual or 'unknown'} instead of the requested "
+                                f"{params['sandbox']}; the session record was not changed. Another client may "
+                                'have this thread open: close it (sc attach, phone) and retry')
+    return result
 
 
 def active_turn(thread):
@@ -421,7 +528,12 @@ def start(args):
     if not Path(cwd).is_dir():
         raise ValueError(f'directory does not exist: {cwd}')
     config_dir = config_directory(a.config_dir, configured_config, allowed, cwd)
-    with codex_home(config_dir), lock('allocation'), shared_lock(a.name, base=True), contextlib.ExitStack() as locks:
+    if a.auto:
+        if a.resume:
+            raise ValueError('--auto cannot start a resumed session in a fresh worktree; use sc restart for an existing session')
+    with codex_home(config_dir), contextlib.ExitStack() as allocation, contextlib.ExitStack() as locks:
+        allocation.enter_context(lock('allocation'))
+        locks.enter_context(shared_lock(a.name, base=True))
         existing = records()
         names = screen_names() | set(existing) | gemini_names() | unverified_names()
         sid_dir = Path.home() / '.local/share/wk-spawn/sid'
@@ -431,7 +543,13 @@ def start(args):
         names |= set(records()) | screen_names() | gemini_names() | unverified_names() | {p.stem for p in sid_dir.glob('*.sid')}
         if name.casefold() in {n.casefold() for n in names}:
             raise ValueError(f'{name} is already registered; use sc restart or choose another name')
-        with Admission(name, 'codex') as admission, RPC(start=True) as rpc:
+        with Admission(name, 'codex') as admission, UnusedCheckout(
+                admission, RPCError, name, cwd) as checkout, RPC(start=True) as rpc:
+            if a.auto:
+                # The name is reserved by its own lock and the admission entry. Do not make
+                # launches of other projects fail while a large checkout or a hook runs.
+                allocation.close()
+                cwd = checkout.create(cwd, lambda path: config_directory(a.config_dir, configured_config, allowed, path))
             params = {'cwd': cwd, 'approvalPolicy': 'never',
                       'sandbox': a.sandbox or ('danger-full-access' if a.auto else 'workspace-write')}
             if not a.resume:
@@ -443,6 +561,8 @@ def start(args):
                 print(f'WARN lineage record failed for {name}: {exc}', file=sys.stderr)
             params.update(scratch_params(name, cwd, params['sandbox']))
             params['config'].update(child_config(admission.child))
+            if a.auto:
+                protect_auto_env(params['config'], cwd)
             if a.resume:
                 original = rpc.call('thread/read', {'threadId': a.resume, 'includeTurns': True})['thread']
                 if Path(original['cwd']).resolve() != Path(cwd):
@@ -453,15 +573,23 @@ def start(args):
                     raise ValueError('resume ID is already bound; use sc restart for its registered name')
                 params['threadId'] = a.resume
                 admission.attempted = True
-                result = rpc.call('thread/fork' if a.fork else 'thread/resume', params)
+                if a.fork:
+                    result = rpc.call('thread/fork', params)
+                else:
+                    try:
+                        result = resume_thread(rpc, params)
+                    except SandboxNotApplied:
+                        admission.attempted = False  # the thread stays with its other client
+                        raise
             else:
                 admission.attempted = True
                 result = rpc.call('thread/start', params)
+            checkout.started = True  # a thread now uses the directory
             tid = result['thread']['id']
             rpc.call('thread/name/set', {'threadId': tid, 'name': 'wk-' + name})
             record = {'agent': 'codex', 'name': name, 'thread_id': tid, 'cwd': cwd,
                       'sandbox': params['sandbox'], 'stopped': False, 'wk_child': admission.child, 'config_dir': config_dir,
-                      'project_name': a.name}
+                      'project_name': a.name, 'auto': a.auto, 'sandbox_explicit': a.sandbox is not None}
             # Publish the exact ID returned by Codex, never infer the most recent log.
             read(rpc, record)
             save(record)
@@ -588,6 +716,8 @@ def operate(command, args, record):
         with RPC() as rpc:
             thread = read(rpc, record, turns=True)
             area = scratch_params(name, record['cwd'], record['sandbox'])
+            if record.get('auto'):
+                protect_auto_env(area['config'], record['cwd'])
             if record.get('wk_child'):
                 area['config'].update(child_config(record['wk_child']))
             if not active_turn(thread):
@@ -609,6 +739,9 @@ def operate(command, args, record):
         raise ValueError(f'Codex {command} is not supported; use sc attach / sessions / capture')
     with contextlib.ExitStack() as operation, RPC(start=command == 'restart') as rpc:
         operation.enter_context(lock(name))
+        # The record was read before the lock; another kill/restart may have finished since.
+        if records().get(name) != record:
+            raise ValueError(f'{name}: session changed while waiting for the operation; retry')
         thread = read(rpc, record, turns=True)
         tid = record['thread_id']
         if command in {'sessions', 'sess'}:
@@ -639,14 +772,32 @@ def operate(command, args, record):
                     break
             if active_turn(thread):
                 raise ValueError('Codex is working; wait or sc kill before restarting')
+            # Only access that --auto granted is lowered, never a --sandbox the user chose.
+            # Records without 'auto' predate dedicated worktrees and may come from either.
+            if (record['sandbox'] == 'danger-full-access' and record.get('auto', True)
+                    and not record.get('sandbox_explicit')
+                    and not dedicated_auto_worktree(record['cwd'])):
+                reason = ('not verified as a dedicated --auto worktree' if 'auto' in record else
+                          'this older record does not show whether --auto or --sandbox granted danger-full-access')
+                print(f'WARNING {name}: {reason}; restarting with workspace-write', file=sys.stderr)
+                record.update(sandbox='workspace-write', auto=False)
             with Admission(name, 'codex', restart=True) as admission:
                 if record['stopped']:
                     rpc.call('thread/unarchive', {'threadId': tid})
                 area = scratch_params(name, record['cwd'], record['sandbox'])
+                if record.get('auto'):
+                    protect_auto_env(area['config'], record['cwd'])
                 area['config'].update(child_config(admission.child))
                 admission.attempted = True
-                rpc.call('thread/resume', {'threadId': tid, 'cwd': record['cwd'],
-                                          'approvalPolicy': 'never', 'sandbox': record['sandbox'], **area})
+                try:
+                    resume_thread(rpc, {'threadId': tid, 'cwd': record['cwd'],
+                                        'approvalPolicy': 'never', 'sandbox': record['sandbox'], **area})
+                except SandboxNotApplied:
+                    if record['stopped']:
+                        rpc.call('thread/archive', {'threadId': tid})
+                    # The previous state is known and still recorded, so a retry must stay possible.
+                    admission.attempted = False
+                    raise
                 record['stopped'] = False
                 record['wk_child'] = admission.child
                 save(record)
@@ -687,6 +838,7 @@ def operate(command, args, record):
             if active_turn(thread):
                 if a.no_queue:
                     raise ValueError('Codex is working; message was not sent')
+                refuse_wider_sandbox(rpc.call('thread/resume', {'threadId': tid}), record)
                 message_id = queue_message(tid, a.message)
                 operation.close()
                 # codex queue only registers work; --wait never waits for a queued message.
@@ -696,9 +848,11 @@ def operate(command, args, record):
                       'sandbox': record['sandbox'], 'approvalPolicy': 'never'}
             if not_loaded(thread):
                 params.update(scratch_params(name, record['cwd'], record['sandbox']))
+                if record.get('auto'):
+                    protect_auto_env(params['config'], record['cwd'])
                 if record.get('wk_child'):
                     params['config'].update(child_config(record['wk_child']))
-            rpc.call('thread/resume', params)
+            refuse_wider_sandbox(rpc.call('thread/resume', params), record)
             turn = rpc.call('turn/start', {'threadId': tid, 'input': [{'type': 'text', 'text': a.message}]})['turn']
             # Waiting must not prevent a separate sc kill from interrupting this turn.
             operation.close()

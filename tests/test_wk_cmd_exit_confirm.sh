@@ -3,6 +3,8 @@
 # failure when the screen session has legitimately ended by the time the
 # post-send composer recheck runs.
 set -euo pipefail
+# Never source the caller's sc.conf: it can replace the fake screen with the real one.
+unset SC_CONF_FILE WK_CONF_DIR
 
 # See test_wk_force.sh for why this must be neutralized: a wk-managed session
 # (this script may itself be running inside one) can already export
@@ -13,6 +15,7 @@ WK_PROJECTS_CONF=""
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/wk-cmd-exit.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT INT TERM
+export WK_TMP_DIR="$TMP/wk"
 
 HOME_DIR="$TMP/home"
 PROJECT="$TMP/project"
@@ -52,8 +55,8 @@ case "$action" in
     [ "$(<"$FAKE_STATE")" != "ended" ] || exit 1
     output="${!#}"
     case "$(<"$FAKE_STATE")" in
-      empty) printf '──── test ────\n❯\n────────────────\n' > "$output" ;;
-      match) printf '──── test ────\n❯ %s\n────────────────\n' "$(<"$FAKE_TEXT")" > "$output" ;;
+      empty) printf '──── test ────\n❯\302\240\n────────────────\n' > "$output" ;;
+      match) printf '──── test ────\n❯\302\240%s\n────────────────\n' "$(<"$FAKE_TEXT")" > "$output" ;;
     esac
     ;;
   readreg) cp "${!#}" "$FAKE_TEXT" ;;

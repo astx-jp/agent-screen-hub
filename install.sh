@@ -278,7 +278,9 @@ load_agent() {
   done
   [ -f "$plist" ] || { echo "plist not found (run without flags first): $plist" >&2; exit 1; }
   if launchctl print "gui/${UID_VAL}/${label}" >/dev/null 2>&1; then
-    echo "既に稼働中: gui/${UID_VAL}/${label} — 何もしません(再起動が必要なら手動で kickstart してください)"
+    echo "既に稼働中: gui/${UID_VAL}/${label} — 何もしません"
+    echo "sc を更新した後は spawner の再起動が必要です。実行中・起動待ちの仕事が無い時に次を実行してください:"
+    echo "  launchctl kickstart -k gui/${UID_VAL}/${label}"
     return 0
   fi
   mkdir -p "$HOME/.local/share/wk-spawn"

@@ -2,7 +2,7 @@
 # Mock-only regressions for SID-directory selection and explicit archive exits.
 set -euo pipefail
 # Hermetic: wk sessions export WK_* (WK_PROJECTS_CONF, WK_SCREEN, ...); never inherit them.
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -63,9 +63,9 @@ case "$action" in
     content=""
     [ -n "${FAKE_COMPOSER_BUF:-}" ] && [ -f "$FAKE_COMPOSER_BUF" ] && content="$(cat "$FAKE_COMPOSER_BUF")"
     if [ -n "$content" ]; then
-      printf '──── test ────\n❯ %s\n────────────────\n' "$content" > "$output"
+      printf '──── test ────\n❯\302\240%s\n────────────────\n' "$content" > "$output"
     else
-      printf '──── test ────\n❯\n────────────────\n' > "$output"
+      printf '──── test ────\n❯\302\240\n────────────────\n' > "$output"
     fi
     ;;
   stuff)

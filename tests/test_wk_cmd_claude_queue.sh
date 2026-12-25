@@ -1,7 +1,7 @@
 #!/bin/bash
 # Hermetic regression tests for Claude Code's native busy queued_input path.
 set -euo pipefail
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 WK_PROJECTS_CONF=""
 
@@ -45,11 +45,11 @@ for arg in "$@"; do
 done
 render() {
   case "$(<"$FAKE_STATE")" in
-    busy) printf '· Thinking… (1s)\n──── test ────\n❯\n────────────────\n' ;;
-    draft) printf '· Thinking… (1s)\n──── test ────\n❯ %s\n────────────────\n' "$(<"$FAKE_TEXT")" ;;
-    queued) printf '· Thinking… (1s)\n──── test ────\n❯ Press up to edit queued messages\n────────────────\n' ;;
+    busy) printf '· Thinking… (1s)\n──── test ────\n❯\302\240\n────────────────\n' ;;
+    draft) printf '· Thinking… (1s)\n──── test ────\n❯\302\240%s\n────────────────\n' "$(<"$FAKE_TEXT")" ;;
+    queued) printf '· Thinking… (1s)\n──── test ────\n❯\302\240Press up to edit queued messages\n────────────────\n' ;;
     choice) printf 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel · Tab to amend\n' ;;
-    empty) printf '──── test ────\n❯\n────────────────\n' ;;
+    empty) printf '──── test ────\n❯\302\240\n────────────────\n' ;;
   esac
 }
 case "$action" in

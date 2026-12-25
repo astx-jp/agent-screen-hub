@@ -1,0 +1,24 @@
+❯ 1. Bash で touch r1.txt を1回だけ実行する
+  2. その後 AskUserQuestion で色（赤/青）を聞く
+  3. 説明は書かない
+
+⏺ ファイルを作成して、色を聞きます。
+
+⏺ Bash(touch r1.txt)
+  ⎿  Waiting…
+
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+
+   touch r1.txt
+   Create r1.txt file
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to
+      /work/example from this
+      project
+   3. No
+
+ Esc to cancel · Tab to amend
+

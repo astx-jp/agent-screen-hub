@@ -23,12 +23,59 @@ SPEC.loader.exec_module(wk_session_state)
 
 
 class StateHookTests(unittest.TestCase):
+    def test_wait_notification_only_on_state_transition(self) -> None:
+        with mock.patch.dict(os.environ, {"WK_SESSION_NAME": "demo", "WK_LAUNCH_ID": "one", "STY": "123.wk-demo"}), \
+             mock.patch.object(wk_session_state.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "123.wk-demo (Detached)\n", "")), \
+             mock.patch.object(wk_session_state.subprocess, "Popen") as send:
+            wait = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}
+            wk_session_state.update_state(wait, self.state_file)
+            wk_session_state.update_state(wait, self.state_file)
+            self.assertEqual(1, send.call_count)
+            self.assertEqual(["--notify-wait", "waiting_choice"], send.call_args.args[0][-2:])
+            wk_session_state.update_state({"hook_event_name": "UserPromptSubmit"}, self.state_file)
+            wk_session_state.update_state(wait, self.state_file)
+            self.assertEqual(2, send.call_count)
+
+    def test_one_question_sends_one_wait_notification(self) -> None:
+        with mock.patch.dict(os.environ, {"WK_SESSION_NAME": "demo", "WK_LAUNCH_ID": "one"}), \
+             mock.patch.object(wk_session_state.subprocess, "Popen") as send:
+            question = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}
+            permission = {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion"}
+            prompt = {"hook_event_name": "Notification", "notification_type": "permission_prompt"}
+            for events in ((question, permission, prompt), (question, prompt)):
+                with self.subTest(events=len(events)):
+                    send.reset_mock()
+                    wk_session_state.update_state({"hook_event_name": "UserPromptSubmit"}, self.state_file)
+                    for event in events:
+                        wk_session_state.update_state(event, self.state_file)
+                    self.assertEqual(["waiting_choice"], [c.args[0][-1] for c in send.call_args_list])
+            # A permission request from another tool is a separate wait.
+            send.reset_mock()
+            wk_session_state.update_state({"hook_event_name": "UserPromptSubmit"}, self.state_file)
+            wk_session_state.update_state(question, self.state_file)
+            wk_session_state.update_state({**permission, "tool_name": "Bash"}, self.state_file)
+            self.assertEqual(["waiting_choice", "waiting_permission"], [c.args[0][-1] for c in send.call_args_list])
+
+    def test_wait_notification_uses_live_screen_identity_after_rename(self) -> None:
+        listing = subprocess.CompletedProcess([], 0, "\t123.wk-new\t(Detached)\n\t999.wk-old\t(Detached)\n", "")
+        with mock.patch.dict(os.environ, {"WK_SESSION_NAME": "old", "WK_LAUNCH_ID": "one", "STY": "123.wk-old"}), \
+             mock.patch.object(wk_session_state.subprocess, "run", side_effect=[listing, subprocess.CompletedProcess([], 0)]) as send:
+            wk_session_state.notify_wait("waiting_permission")
+            self.assertIn("sc attach new", send.call_args.args[0][-1])
+
+    def test_wait_notification_does_not_guess_if_screen_missing(self) -> None:
+        listing = subprocess.CompletedProcess([], 1, "\t999.wk-old\t(Detached)\n", "")
+        with mock.patch.dict(os.environ, {"WK_SESSION_NAME": "old", "WK_LAUNCH_ID": "one", "STY": "123.wk-old"}), \
+             mock.patch.object(wk_session_state.subprocess, "run", return_value=listing) as send:
+            wk_session_state.notify_wait("waiting_permission")
+            self.assertEqual(1, send.call_count)
+
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tempdir.name) / "status"
         self.session_dir = self.state_dir / "project-b-1"
         self.state_file = self.session_dir / "state.json"
-        self.env = os.environ.copy()
+        self.env = {k: v for k, v in os.environ.items() if k not in ("SC_CONF_FILE", "WK_CONF_DIR", "STY")}
         self.env.update(
             {
                 "WK_SESSION_NAME": "project-b-1",

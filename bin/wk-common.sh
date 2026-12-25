@@ -10,6 +10,7 @@ wk_load_hub_config() {
   SC_CONF_FILE="$new_conf"
   export SC_CONF_FILE
   if [ -f "$new_conf" ]; then . "$new_conf"; fi
+  [ -z "${WK_AUTO_CHECKOUT_TIMEOUT_SEC:-}" ] || export WK_AUTO_CHECKOUT_TIMEOUT_SEC
 }
 
 wk_export_admission_config() {
@@ -372,11 +373,16 @@ wk_allocate_name() { # $1=requested base name $2=suffix(省略可, xxx-n_yyyのy
     WK_SCRIPT_DIR="${WK_SCRIPT_DIR:-$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)}" wk_admission unverified-names
   fi)
 
-  if [ -n "$want_suffix" ]; then
-    printf '%s-%s_%s\n' "$requested" "$((max + 1))" "$want_suffix"
-  else
-    printf '%s-%s\n' "$requested" "$((max + 1))"
-  fi
+  # 大小文字だけ違う台帳名と重なる名前は、sc new が「case-colliding」で必ず拒否する。
+  # 上の連番集計は大小文字を区別するので、選んだ名前が重なる時だけ次の番号へ進める。
+  local sid_names candidate
+  sid_names=$(ls -1A "$sid_dir" 2>/dev/null | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  while :; do
+    candidate="$requested-$((max + 1))${want_suffix:+_$want_suffix}"
+    LC_ALL=C grep -Fqx -e "$(printf '%s.sid' "$candidate" | LC_ALL=C tr '[:upper:]' '[:lower:]')" <<< "$sid_names" || break
+    max=$((max + 1))
+  done
+  printf '%s\n' "$candidate"
 }
 
 wk_sid_file_exact() { # $1=name -> 標準sid stateが大小文字も含めた実ファイル名で存在すれば0
@@ -1195,7 +1201,7 @@ wk_sid_recover() { # $1=logical name $2=exact screen id
   fi
   local recover_name="$1" recover_screen="$2" recover_sid_dir recover_lock recover_snapshot
   local recover_initial recover_pid recover_cwd recover_open recover_rc recover_sid recover_config
-  local recover_aliases recover_backup recover_launch recover_generation recover_generation_path recover_generation_rc recover_root
+  local recover_aliases recover_backup recover_launch recover_generation recover_generation_path recover_generation_rc recover_root recover_live_sid recover_live_launch
   local -a recover_roots=()
   wk_sid_recover_cleanup() {
     rm -f "${recover_snapshot:-}"
@@ -1267,6 +1273,22 @@ wk_sid_recover() { # $1=logical name $2=exact screen id
     return 1
   fi
   IFS=$'\t' read -r recover_sid recover_config <<< "$recover_open"
+  # タイトルが一致するだけの古い会話を掴まない。いまの起動の状態 hook が書いた会話の id と
+  # 食い違う時は登録しない。同じ名前の以前の起動が残した状態や、起動を確かめられない状態は
+  # いまの会話の証拠にならないので、状態が無い時と同じくタイトルだけで判断する。
+  recover_live_launch=$(wk_screen_launch_id "${recover_screen%%.*}")
+  recover_live_sid=""
+  [ -z "$recover_live_launch" ] || recover_live_sid=$(python3 -c 'import json,sys
+try:
+    state=json.load(open(sys.argv[1],encoding="utf-8"))
+    value=state.get("session_id") if state.get("launch_id")==sys.argv[2] else ""
+except (OSError,ValueError,AttributeError): value=""
+print(value if isinstance(value,str) else "")' "${WK_STATE_DIR:-$HOME/.local/share/wk-spawn/status}/$recover_name/state.json" "$recover_live_launch" 2>/dev/null) || recover_live_sid=""
+  if [ -n "$recover_live_sid" ] && [ "$recover_live_sid" != "$recover_sid" ]; then
+    wk_sid_recover_cleanup
+    printf 'sid回収失敗（タイトルが一致する会話 %s は、いま開いている会話 %s と異なります）\n' "$recover_sid" "$recover_live_sid"
+    return 1
+  fi
   if ! wk_sid_identity_lock_acquire "$recover_sid_dir" "$recover_sid"; then
     wk_sid_recover_cleanup
     printf 'sid回収失敗（session id台帳ロックを取得できません）\n'
@@ -1696,7 +1718,7 @@ wk_archive_summary_unavailable() { # $1=reason -> metadata本文用の1行
 wk_archive_write_metadata() { # $1=file $2=name $3=dir $4=sid $5=last ISO $6=archived ISO $7=body [$8=error]
   local archive_file="${1:-}" name="${2:-}" dir="${3:-}" sid="${4:-}"
   local last_active="${5:-}" archived_at="${6:-}" body="${7:-}" error="${8:-}"
-  local archive_dir tmp value
+  local archive_dir tmp value old_sid
   [ "$#" -ge 7 ] && [ -n "$archive_file" ] || return 2
   for value in "$name" "$dir" "$sid" "$last_active" "$archived_at"; do
     case "$value" in *$'\n'*|*$'\r'*) return 2 ;; esac
@@ -1708,6 +1730,12 @@ wk_archive_write_metadata() { # $1=file $2=name $3=dir $4=sid $5=last ISO $6=arc
     *) archive_dir="." ;;
   esac
   mkdir -p "$archive_dir" || return 1
+  # 同じ名前を別の会話に使い回した時、前の会話の要約を上書きで失わない。
+  if old_sid=$(wk_archive_read_metadata "$archive_file" sid) && [ "$old_sid" != "$sid" ]; then
+    case "$old_sid" in ''|*[!A-Za-z0-9_-]*) old_sid=unknown ;; esac
+    mkdir -p "$archive_dir/previous" \
+      && cp -p "$archive_file" "$archive_dir/previous/$name-$old_sid.md" || return 1
+  fi
   tmp="${archive_file}.tmp.$$"
   (
     umask 077
@@ -2005,7 +2033,7 @@ dir_candidates_hint() ( # $1=name -> "dirname [alias, ...], ..." / 候補なし�
 )
 
 wk_direct_child_pids() { # $1=parent pid -> child pids, one per line
-  /bin/ps -axo pid=,ppid= 2>/dev/null | awk -v parent="$1" '$2 == parent { print $1 }'
+  "${WK_VERIFY_PS:-/bin/ps}" -axo pid=,ppid= 2>/dev/null | awk -v parent="$1" '$2 == parent { print $1 }'
 }
 
 # screen の親プロセス自体は起動コマンド文字列に claude を含むため候補にしない。
@@ -2019,7 +2047,7 @@ wk_find_claude_pid() { # $1=screen root pid $2=claude executable -> pid
     index=$((index + 1))
     while IFS= read -r child; do
       [ -n "$child" ] || continue
-      command=$(/bin/ps -ww -p "$child" -o command= 2>/dev/null)
+      command=$("${WK_VERIFY_PS:-/bin/ps}" -ww -p "$child" -o command= 2>/dev/null)
       case "$command" in
         "$claude_bin"|"$claude_bin "*) printf '%s\n' "$child"; return 0 ;;
       esac
@@ -2027,6 +2055,12 @@ wk_find_claude_pid() { # $1=screen root pid $2=claude executable -> pid
     done < <(wk_direct_child_pids "$current")
   done
   return 1
+}
+
+# sc new は WK_LAUNCH_ID を起動コマンドの文字列で渡し、screen server の引数にそのまま残る。
+wk_screen_launch_id() { # $1=screen server pid -> その窓の起動 id(状態 hook なしの起動・確認不能なら空)
+  "${WK_VERIFY_PS:-/bin/ps}" -ww -p "$1" -o command= 2>/dev/null \
+    | LC_ALL=C sed -nE 's/^.* exec env .* WK_LAUNCH_ID=([0-9]+-[0-9]+-[0-9]+) .*$/\1/p' | head -n 1
 }
 
 wk_pid_cwd() { # $1=pid -> cwd path
@@ -2665,6 +2699,104 @@ wk_model_recorded() { # $1=name -> 記録済みモデル(無い/不正なら何�
   printf '%s\n' "$model"
 }
 
+# --- --auto 専用の worktree ---------------------------------------------------
+# --auto で起動した論理名と worktree の対応。sc restart / resume は、この記録があり、
+# 今もその専用 worktree の中だと確かめられた時だけ無人実行を引き継ぐ。
+wk_auto_file() { # $1=name
+  printf '%s/.local/share/wk-spawn/auto/%s.auto\n' "$HOME" "$1"
+}
+
+wk_auto_record() { # $1=name $2=worktree 内の起動先(空なら記録を消す)
+  local file
+  file=$(wk_auto_file "$1")
+  if [ -z "${2:-}" ]; then
+    rm -f "$file"
+    return
+  fi
+  mkdir -p "${file%/*}" || return 1
+  printf '%s\n' "$2" > "$file.tmp.$$" && mv -f "$file.tmp.$$" "$file"
+}
+
+# 起動してから .sid を書くまで(検出に失敗すれば書かれない)の作業フォルダ。
+# wk_auto_worktree.py が、使用中の worktree を消さないために読む。
+wk_launching_record() { # $1=sid dir $2=name $3=起動先
+  printf '%s\n' "$3" > "$1/$2.launching.tmp.$$" && mv -f "$1/$2.launching.tmp.$$" "$1/$2.launching"
+}
+
+# 作業フォルダとは別にセッションへ渡したフォルダ(agy の --add-dir)。NUL 区切り。
+# restart は渡し直さないが、会話が使い続けるかもしれないので、同じ名前の記録には足すだけにする。
+wk_extra_dirs_record() { # $1=sid dir $2=name $3=起動先 $4...=--add-dir <dir> の並び
+  local file="$1/$2.dirs" base="$3"
+  shift 3
+  while [ $# -ge 2 ]; do
+    case "$2" in /*) printf '%s\0' "$2" ;; *) printf '%s\0' "$base/$2" ;; esac >> "$file" || return 1
+    shift 2
+  done
+}
+
+wk_auto_resumable() { # $1=name $2=dir -> 無人実行を引き継いでよければ 0
+  local file recorded=""
+  file=$(wk_auto_file "$1")
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  IFS= read -r recorded < "$file" || true
+  [ -n "$recorded" ] && [ "$recorded" -ef "$2" ] || return 1
+  "$(wk_python3)" "$WK_SCRIPT_DIR/wk_auto_worktree.py" --dedicated "$2" 2>/dev/null
+}
+
+WK_AUTO_SOURCE=""
+WK_AUTO_DIR=""
+WK_AUTO_PID=""
+WK_AUTO_OUT=""
+WK_AUTO_BEFORE=""
+
+wk_last_job() { (set +u; printf '%s' "$!"); } # bash 3.2 の set -u では、未設定の $! を既定値付きでも読めない
+
+wk_auto_checkout_finish() {
+  local rc=0
+  wait "$WK_AUTO_PID" || rc=$?
+  # どこで中断されても、wk_auto_cleanup が場所を読み直せる順にする。
+  WK_AUTO_DIR=$(cat "$WK_AUTO_OUT" 2>/dev/null) || WK_AUTO_DIR=""
+  WK_AUTO_PID=""
+  rm -f "$WK_AUTO_OUT"
+  return "$rc"
+}
+
+# checkout の間も依頼の取り消しと期限を見る(フックが終わらないと spawner 全体が塞がるため)。
+wk_auto_checkout() { # $1=dir -> WK_AUTO_DIR。取り消し時は REQUEST_CANCEL_REASON も入る
+  REQUEST_CANCEL_REASON=""
+  WK_AUTO_SOURCE="$1"
+  WK_AUTO_BEFORE=$(wk_last_job)
+  WK_AUTO_OUT=$(wk_mktemp wk-auto) || return 1
+  "$(wk_python3)" "$WK_SCRIPT_DIR/wk_auto_worktree.py" --limited "$1" > "$WK_AUTO_OUT" &
+  WK_AUTO_PID=$!
+  while kill -0 "$WK_AUTO_PID" 2>/dev/null; do
+    if [ -n "${WK_SPAWN_REQUEST_ID:-}" ] && request_is_cancelled "$WK_SPAWN_REQUEST_ID"; then
+      kill -TERM "$WK_AUTO_PID" 2>/dev/null
+      break
+    fi
+    sleep 0.2
+  done
+  wk_auto_checkout_finish
+}
+
+# エージェントを起動する前に終わった時だけ、作った worktree を片付ける。
+wk_auto_cleanup() {
+  # 片付けの途中で切り上げると worktree が残る。無視の設定は子の python・git にも引き継がれる。
+  trap '' HUP INT QUIT TERM
+  # 起動した直後、PID を控える前に中断された場合。
+  if [ -z "$WK_AUTO_PID" ] && [ -e "$WK_AUTO_OUT" ]; then
+    if [ "$(wk_last_job)" != "$WK_AUTO_BEFORE" ]; then WK_AUTO_PID=$!; else rm -f "$WK_AUTO_OUT"; fi
+  fi
+  if [ -n "$WK_AUTO_PID" ]; then
+    kill -TERM "$WK_AUTO_PID" 2>/dev/null
+    wk_auto_checkout_finish
+  fi
+  [ -n "$WK_AUTO_DIR" ] || return 0
+  "$(wk_python3)" "$WK_SCRIPT_DIR/wk_auto_worktree.py" --remove "$WK_AUTO_SOURCE" "$WK_AUTO_DIR" \
+    || printf 'NOTE: --auto worktree was left in place: %s\n' "$WK_AUTO_DIR" >&2
+  WK_AUTO_DIR=""
+}
+
 # A successful probe checks only state-file creation, not screen or socket access.
 wk_sandbox_preflight() {
   [ -n "${CODEX_SANDBOX:-}" ] || return 0
@@ -2687,4 +2819,58 @@ PYPROBE
     printf 'sc: cannot write state directory %s; run outside the sandbox or add the state directory to sandbox_workspace_write.writable_roots in Codex configuration. For sc new --agent codex, --auto affects the child sandbox only.\n' "$base" >&2
     return 1
   fi
+}
+
+request_is_cancelled() { # $1=id; return 0 if this request must not start
+  local request_id="$1" owner_file owner_pid owner_deadline owner_start now current_start
+  REQUEST_CANCEL_REASON=""
+  if [ -e "$REQ/$request_id.cancel" ]; then
+    REQUEST_CANCEL_REASON="cancel-marker"
+    return 0
+  fi
+  owner_file="$REQ/$request_id.owner"
+  [ -f "$owner_file" ] || return 1
+  IFS=$'\t' read -r owner_pid owner_deadline owner_start < "$owner_file" || {
+    REQUEST_CANCEL_REASON="owner-read-failed"
+    return 0
+  }
+  case "$owner_pid" in ''|*[!0-9]*) REQUEST_CANCEL_REASON="owner-pid-invalid"; return 0;; esac
+  if [ -n "$owner_deadline" ]; then
+    case "$owner_deadline" in *[!0-9]*) REQUEST_CANCEL_REASON="owner-deadline-invalid"; return 0;; esac
+    now=$(date +%s)
+    if [ "$now" -ge "$owner_deadline" ]; then
+      REQUEST_CANCEL_REASON="owner-deadline-expired"
+      return 0
+    fi
+  fi
+  if ! kill -0 "$owner_pid" 2>/dev/null; then
+    REQUEST_CANCEL_REASON="owner-not-alive"
+    return 0
+  fi
+  # kill -0はPID再利用を見分けられない。要求元が記録したプロセス開始時刻と現在の
+  # 開始時刻を突き合わせ、deadline内にownerが死んで同pidが別プロセスへ再利用された
+  # ケースを検知する(owner_startが空なら旧フォーマットとして従来通りスキップ)。
+  # LC_ALL=C TZ=UTCはsc-req側と表示形式を一致させるため固定(locale/TZ差異による
+  # 誤判定=生存中の同一pidをowner-pid-reused扱いする事故を防ぐ)。
+  # "unknown"はsc-req側でps取得自体に失敗した印。旧フォーマット(フィールド無し
+  # で空)とは区別し、真偽を確認できない以上fail-closedでcancel扱いにする。
+  if [ -n "$owner_start" ]; then
+    if [ "$owner_start" = "unknown" ]; then
+      REQUEST_CANCEL_REASON="owner-start-unknown"
+      return 0
+    fi
+    # psをsedへパイプすると(pipefail無しでは)psの非0終了が隠れるため、ps自体の
+    # 終了statusを直接確認する(sedへの整形は別コマンドに分離)。
+    current_start=$(LC_ALL=C TZ=UTC ps -o lstart= -p "$owner_pid" 2>/dev/null)
+    if [ $? -ne 0 ]; then
+      REQUEST_CANCEL_REASON="owner-pid-reused"
+      return 0
+    fi
+    current_start=$(printf '%s' "$current_start" | sed 's/^ *//;s/ *$//')
+    if [ -z "$current_start" ] || [ "$current_start" != "$owner_start" ]; then
+      REQUEST_CANCEL_REASON="owner-pid-reused"
+      return 0
+    fi
+  fi
+  return 1
 }

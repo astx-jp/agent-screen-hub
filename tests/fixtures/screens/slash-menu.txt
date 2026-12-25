@@ -1,0 +1,24 @@
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────── demo ─
+❯ /compact
+────────────────────────────────────────────────────────────────────────────────
+  ❯ /compact                        Free up context by summarizing the
+                                    conversation so far
+
+
+
+                                    any request to do something in an app on …
+    /computer-use                   Let Claude work in the apps on your Mac
+    /autocompact                    Set how full the context gets before
+                                    auto-summarizing
+
+                                    outputs (actual vs layer overlay) by gene…
+
+

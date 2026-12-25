@@ -1,0 +1,24 @@
+
+
+
+
+
+
+
+ ▐▛███▛█   Claude Code v2.1.258
+
+  ▝▝ ▝▝    /work/example
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────── demo ─
+❯ 1. aaa
+  2. Esc to cancel
+  3. ccc
+────────────────────────────────────────────────────────────────────────────────
+  ctx 0                                 ✔ Update installed · Restart to update
+  ⏸ manual mode on                                   ctrl+g to edit in VS Code
+                                                                           /rc
+

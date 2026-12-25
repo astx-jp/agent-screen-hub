@@ -2,6 +2,8 @@
 # Mock-only regressions for wk's temp area and the Claude scratchpad instruction
 # (no real screen; every path lives under the test directory).
 set -euo pipefail
+# Never source the caller's sc.conf: it can replace the fake screen with the real one.
+unset SC_CONF_FILE WK_CONF_DIR
 
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-$HOME/.cache}/wk-scratch.XXXXXX")"
@@ -76,7 +78,7 @@ for arg in "$@"; do
   [ "$arg" = "-X" ] && seen=1
 done
 case "$action" in
-  hardcopy) printf '──── test ────\n❯\n────────────────\n' > "${!#}" ;;
+  hardcopy) printf '──── test ────\n❯\302\240\n────────────────\n' > "${!#}" ;;
   quit) printf '0\n' > "$FAKE_ALIVE" ;;
 esac
 exit 0

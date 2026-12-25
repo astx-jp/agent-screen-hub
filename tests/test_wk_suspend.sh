@@ -1,7 +1,7 @@
 #!/bin/bash
 # Mock-only suspend/resume lifecycle and cleanup regressions.
 set -euo pipefail
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/bin/wk-common.sh"
@@ -24,7 +24,7 @@ if [ "${1:-}" = -ls ]; then
   exit 0
 fi
 case "$*" in
-  *hardcopy*) printf '❯ \n' > "${!#}" ;;
+  *hardcopy*) printf '────────────────\n❯\302\240\n────────────────\n' > "${!#}" ;;
   *readreg*) cp "${!#}" "$FAKE_ALIVE.paste" ;;
   *stuff*)
     if [ "${!#}" = $'\r' ] && [ -f "$FAKE_ALIVE.paste" ]; then

@@ -3,7 +3,7 @@
 # '1'/'2' (send), answers the "Turn off" prompt with '0' by default and Esc only with WK_FEEDBACK_KEEP=1.
 set -euo pipefail
 # Hermetic: wk sessions export WK_* (WK_PROJECTS_CONF, WK_SCREEN, ...); never inherit them.
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/bin/wk-common.sh"
@@ -30,7 +30,7 @@ case "$cmd" in
     case "$mode" in
       panel) printf '✻ Bug report drafted: x\n1 to review · 2 to send · 0 to dismiss · +%s more queued\n · %s feedback drafts\n' "$((q-1))" "$q" > "$3" ;;
       confirm) printf 'Turn off Claude-drafted feedback?\n0 to turn off · Esc to keep\n' > "$3" ;;
-      *) printf '❯ \n' > "$3" ;;
+      *) printf '────────────────\n❯\302\240\n────────────────\n' > "$3" ;;
     esac ;;
   stuff)
     k="$3"; printf '%q\n' "$k" >> "$D/keys"

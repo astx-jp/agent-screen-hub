@@ -73,12 +73,12 @@ if [ -n "$wk_req_prompt_file" ]; then
 fi
 
 agent_adapter=Codex
-adapter_out=$(python3 "$WK_SCRIPT_DIR/wk-codex.py" req "$@")
+adapter_out=$("$(wk_python3)" "$WK_SCRIPT_DIR/wk-codex.py" req "$@")
 codex_route_status=$?
 if [ "$codex_route_status" -eq 75 ]; then
   # Gemini CLI のアダプタも 75 を返せば、Claude/agy の spawner 経路へ進む。
   agent_adapter=Gemini
-  adapter_out=$(python3 "$WK_SCRIPT_DIR/wk-gemini.py" req "$@")
+  adapter_out=$("$(wk_python3)" "$WK_SCRIPT_DIR/wk-gemini.py" req "$@")
   codex_route_status=$?
 fi
 [ -z "$adapter_out" ] || printf '%s\n' "$adapter_out"
@@ -125,7 +125,10 @@ usage: sc-req <name> [--agent claude|codex|gemini|agy] [--auto] [--suffix <yyy>]
   --agent <agent>   claude (default), codex, gemini or agy; projects.conf column 3 also selects it.
   --effort <level>  agy: low|medium|high|xhigh|max
   --add-dir <dir>   agy のワークスペースに追加するディレクトリ。複数指定可。
-  --auto            --dangerously-skip-permissions 付きで起動
+  --auto            権限確認を省いて無人実行する。dir を含む Git リポジトリの隣に HEAD から
+                    新しい worktree(<repo>-wk-auto-<ID>)を作り、そこで起動する。
+                    未コミット・未追跡のファイルは入らない。worktree は終了後も残る。
+                    --continue・--resume・--add-dir とは併用できない
   --resume <id>     指定セッションIDで会話を復元
   --fork            --resume と併用: 元IDを汚さず新IDへ分岐
   --replace-sid     既存の別SID登録を、退避ファイルを作って明示的に置換する。
@@ -217,6 +220,7 @@ shift
 # --suffix はここで消費して採番済み名に埋め込むため、spawner/wk newへは転送しない
 # （転送すると sc new 側の未知フラグ扱いになり extra_dir と誤認されるため）。
 extra_dir=""
+req_auto=""
 exact_name=""
 wk_req_suffix=""
 agent=""
@@ -227,6 +231,11 @@ while [ "$arg_index" -lt "${#args[@]}" ]; do
   arg="${args[$arg_index]}"
   case "$arg" in
     --auto|--continue|-c|--fork|--fork-session|--replace-sid|--plain)
+      [ "$arg" != --auto ] || req_auto=1
+      forward_args+=("$arg") ;;
+    --restart-auto)
+      # sc restart / resume だけが使う内部フラグ。sc new が起動直前に確かめ直す。
+      [ "${WK_LIFECYCLE_LOCK_HELD:-0}" = 1 ] || wk_req_fail "$requested_name" "-" "未知のオプション: $arg"
       forward_args+=("$arg") ;;
     --exact-name)
       exact_name=1
@@ -414,6 +423,22 @@ while :; do
     rm -f "$owner" "$REQ/$id.cancel"
     case "$spawner_result" in
       OK*)
+        if [ -n "$req_auto" ]; then
+          if [[ ! "$spawner_result" =~ ^OK\ spawned\ generation=([^[:space:]]+)\ sid=([^[:space:]]+)$ ]]; then
+            wk_req_fail "$name" "$dir" "auto requires a fresh spawner generation"
+          fi
+          auto_generation=${BASH_REMATCH[1]}
+          auto_sid=${BASH_REMATCH[2]}
+          if ! wk_sid_generation_matches_current "$SID_DIR" "$name" "$auto_generation" \
+            || [ "$(cut -f1 "$SID_DIR/$name.sid" 2>/dev/null)" != "$auto_sid" ]; then
+            wk_req_fail "$name" "$dir" "auto launch generation could not be verified"
+          fi
+          auto_dir=$(cut -f2 "$SID_DIR/$name.sid" 2>/dev/null) || auto_dir=""
+          if [ -z "$auto_dir" ] || ! "$(wk_python3)" "$WK_SCRIPT_DIR/wk_auto_worktree.py" --verify "$dir" "$auto_dir"; then
+            wk_req_fail "$name" "$dir" "auto worktree could not be verified"
+          fi
+          dir="$auto_dir"
+        fi
         if wk_wait_for_launch "$name" "$dir" "" "" "$agent"; then
           printf 'OK %s %s pid=%s%s\n' "$name" "$dir" "$WK_LAUNCH_PID" "${wk_req_hint_note:+ $wk_req_hint_note}"
           if [ -n "$wk_req_prompt_file" ]; then

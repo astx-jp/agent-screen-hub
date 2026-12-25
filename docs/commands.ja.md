@@ -43,6 +43,15 @@ export PATH="$HOME/.local/bin:$PATH"
 spawner は切り離した仕事の依頼を処理します。Claude Remote Control を有効にする操作ではありません。
 すでに稼働中なら変更しません。
 
+稼働中の spawner は、起動した時のコードのまま動き続けます。sc を更新した後（`git pull`、`brew upgrade`）は、切り離した仕事やセッションの起動が進行中でない時に再起動してください。`--load-agent` をもう一度実行しても、稼働中の spawner は再起動しません。ラベルを調べてから再起動します。
+
+```sh
+launchctl list | grep spawner
+launchctl kickstart -k "gui/$(id -u)/<ラベル>"
+```
+
+ラベルは通常 `com.<ユーザー名>.sc-spawner` です。起動済みの名前付きセッションは別のプロセスなので、そのまま続きます。切り離した実行が `FAIL bad-name` になる場合は、この再起動が済んでいません。system の LaunchDaemon では `sudo launchctl kickstart -k "system/<ラベル>"` を使います。
+
 #### バックグラウンド実行時の CLI 設定
 
 spawner の PATH は `~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` に固定されています。
@@ -90,7 +99,7 @@ python3 -m venv "$HOME/.local/share/sc/venv"
 "$HOME/.local/share/sc/venv/bin/python" -m pip install 'websockets>=12'
 ```
 
-`sc` が読み込む設定ファイル（既定は `~/.config/sc/sc.conf`）に `export WK_PYTHON3="$HOME/.local/share/sc/venv/bin/python"` を設定します。セッションの起動を依頼するクライアント `sc-req` は PATH 上の `python3` を使うため、呼び出すシェルで `source "$HOME/.local/share/sc/venv/bin/activate"` を実行してください。
+`sc` と、セッションの起動を依頼するクライアント `sc-req` が読み込む設定ファイル（既定は `~/.config/sc/sc.conf`）に `export WK_PYTHON3="$HOME/.local/share/sc/venv/bin/python"` を設定します。
 
 ## sc run と sc result による実行と結果の取得
 
@@ -110,7 +119,38 @@ TASK
 
 `sc run` は呼び出し元と同じアカウントで動きます（`CLAUDE_CONFIG_DIR`・`CODEX_HOME` を引き継ぎます）。`--detach` を付けると既定のアカウントで動きます。アカウントを選ぶオプションはなく、`projects.conf` のアカウント設定も使いません。
 
-完了時の状態は `ok`、`error`、`timeout`、`limit`、`interrupted` です。`sc run` の終了コードは成功が 0、失敗・中断が 1、起動上限が 3、タイムアウトが 124 です。`sc result` は全件が `ok` のときだけ 0、それ以外は実行中も含め 1 を返します。
+完了時の状態は `ok`、`error`、`timeout`、`limit`、`interrupted`、`verify_failed` です。`sc run` の終了コードは成功が 0、失敗・中断が 1、起動上限が 3、タイムアウトが 124 です。`sc result` は全件が `ok` のときだけ 0、それ以外は実行中も含め 1 を返します。
+
+`--verify CMD` はエージェント成功後に `--dir` でコマンドを実行します。macOS の sandbox-exec が必要です。作業ツリーは読み取り専用で、専用の HOME と TMPDIR を使います。親の設定・認証用環境変数は引き継ぎません。通常の非ゼロ終了は同じ会話に出力末尾を渡して修正を依頼します。`--fix-rounds` は 0〜2 回（既定 2）です。`--timeout` は各ターンと各検証にそれぞれ適用されます。隔離起動失敗、時間切れ、終了値 126・127（実行できない、見つからない）、137・143（プロセスが強制終了された）では修正を依頼せず終了します。126・127 は、検証環境にツールが無い場合と、変更が存在しないコマンドを呼んだ場合があります。sc には区別できないため、`verify[].problem` に両方の可能性を出します。Codex と Gemini は `--auto` なしでは読み取り専用なので、この場合も修正を依頼しません。修正させるには `--auto` を付けてください。Claude と agy には `--auto` の有無によらず依頼しますが、`--auto` なしで編集できるのは利用者の設定で許可した範囲だけです。結果の `verify[]` で終了値、時間切れ、判定、ログを確認できます。検証不合格は `verify_failed` です。detach の検証には、`--verify` に対応した版へ sc を更新した後に再起動した spawner が必要です。`turn_usage[]` は各ターンの使用量、`usage_total` はその合計です。`verify_scratch` は、検証用の一時フォルダを消せなかった時だけ付く項目で、値はそのパスです。使っているプロセスが無いことを確かめてから削除してください。
+
+検証コマンドでは次のことができません。多くは通常の非ゼロ終了と区別できず、修正の依頼につながります。この範囲で動くコマンドを指定してください。
+
+- HOME と TMPDIR 以外への書き込み。どちらも検証のたびに空の状態から始まります。
+- `--dir` の外の読み取り。例外はシステムのフォルダ、`/opt/homebrew`、`/usr/local`、リポジトリの `.git` です。`.git` は、`--auto` の worktree の元になったものも含めて、Git 自身のファイルだけを読めます。書き込みはできません。bare リポジトリのフォルダに置いた worktree やほかのファイルの中身は読めません（フォルダ直下の名前の一覧は見えます）。
+- `--dir` がリポジトリのサブフォルダの場合と、`worktrees/` など Git 自身のフォルダの中に worktree を置いている場合の、そのリポジトリでの git の利用。理由は `verify[].git_unavailable` に出ます。この時、PATH から呼んだ `git` が失敗したのにコマンドの終了値が 0 なら、合格にせず `verify_failed` で終了します。コマンド自身が TMPDIR に作ったリポジトリでの失敗は数えません。どのリポジトリかは、`-C`・`--git-dir`・`GIT_DIR` を含めて git が実際に対象とした物で判断します。`clone`・`fetch`・`pull`・`push`・`ls-remote`・`remote`・`submodule` は別のリポジトリも読むため、終了値が128以上なら常に数えます。`git pull` はリポジトリを読めなくても終了値1を返すことがあり、その失敗は数えません。絶対パスで呼んだ git は対象外です。
+- 通信。localhost での待ち受けも含みます。
+- `ps` など setuid のプログラムの実行。
+- 固定の PATH（`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`）に無いツールの利用。nvm などで入れたツールは見つかりません。
+- `--auto` の場合、`node_modules` など未追跡ファイルの利用。worktree にコピーされないためです。
+
+**agent-wk の全件比較（試行用）**　信頼する runner を候補の外に置き、親が変更前の展開先と完全なコミットIDを確認します。基準の採取は `tests/verify.sh --root DIR --record FILE --base REV` です。FILE は候補の外に新規作成します。採取成功は測定完了を示し、既存の失敗を含む場合があります。候補の検証は `tests/verify.sh --root DIR --baseline FILE --base REV --report NEW_FILE`、または sc run に `--verify tests/verify.sh --verify-baseline FILE --verify-base REV --fix-rounds 0` を付けます。この完全一致のコマンド名は専用モードで、runner が固定した検証器を呼びます。
+
+対象は tests/run-all.sh と同じく test_wk_*.sh と test_*.py です。終了値は 0 が差分合格、1 が修正候補、2 が保留です。基準なし、単独再試験の揺れ、欠落、新規スキップ、環境不一致は保留します。基準から変わった対象ファイルの名前は、合格の場合も含めて必ず report と `verify[]` の `changed_tests` に出ます。テストを弱めた場合も合格になるため、変わったファイルの内容を確認してください。修正を許可する場合は `--auto` と対象ごとの `--verify-fix ID` を付け、修正上限を 1 または 2 にします。基準で通った同一試験が同じ理由で計3回失敗した場合だけ修正します。検証環境で ps が使用できない場合や、Command Line Tools が無い場合は事前確認で保留されます。隔離を外して自動再実行する経路はありません。
+
+候補に `tests/test_wk_verify.py` か `tests/test_wk_run.py` がある場合、次のファイルのどれかを変えると、全テストが通っても必ず保留になります: `bin/sc`、`bin/sc-run.py`、`bin/sc-spawner.sh`、`bin/sc_verify.py`、`bin/sc-admission.py`、`bin/wk-common.sh`、`tests/verify.sh`。この 2 つのテストファイル自体を変えた場合は、テストを始める前に止まります。
+
+### 待ちと完了の通知
+
+通知は既定で無効です。有効にするには `~/.config/sc/sc.conf` に `WK_NOTIFY_EVENTS=1` を設定します。`sc.conf` が無く、旧設定の `~/.config/wk/wk.conf` だけを使っている場合は、そちらに書いても有効になります。
+
+- **待ちの通知**は、`sc new` などで起動した名前付きの Claude のセッションだけが対象です。選択肢の質問、許可の確認、入力の要求で止まった時に通知します。Codex、agy、Gemini のセッションが待ちになっても通知しません。`sc status` で確認してください。
+- **完了の通知**は `sc run` が終わった時に出します。全エージェントが対象で、`--detach` を付けた実行も含みます。通知には結果を取得する `sc result` コマンドを含めます。
+
+同じ状態が続く間は一度だけ通知し、待ち状態に入り直すと再び通知します。
+
+通知は macOS の通知として表示します。設定例 `config/sc.conf.example` に `NOTIFY` と Slack の項目がある版では、`NOTIFY` で `slack`、`macos`、`both` を選べます。
+
+通知を止めるには `WK_NOTIFY_EVENTS=0` と書きます。行を消すだけでは、起動済みの spawner とセッションに前の値が残り、通知が続くことがあります。送信に失敗した時は `~/.local/share/wk-spawn/notify.log`（`WK_SPAWN_BASE` を指定している場合はその中）に記録します。
 
 ### 通常実行の動作確認
 
@@ -200,7 +240,15 @@ sc kill review-1
 sc restart review-1
 ```
 
-末尾に番号を指定した `review-1` はそのままの名前を使います。`review` のような基本名は自動で採番します。Claude Code・Antigravity・Gemini のセッションは GNU screen、Codex はネイティブの app-server daemon を使います。`sc restart` は、その名前に記録した同じエージェントの会話を再開します。
+末尾に番号を指定した `review-1` はそのままの名前を使います。`review` のような基本名は自動で採番します。Claude Code・Antigravity・Gemini のセッションは GNU screen、Codex はネイティブの app-server daemon を使います。`sc restart` は、その名前に記録した同じエージェントの会話を再開します。`--auto` で起動したセッションは、今も `--auto` 専用の worktree の中だと確かめられた時だけ無人実行を引き継ぎます。確かめられない時は通常の権限で起動し、警告を出します。Codex で `--sandbox` を指定したセッションの権限は下げません。古い記録で、全権限が `--auto` と `--sandbox` のどちらによるものか区別できない時も、通常の権限で起動し、警告を出します。`sc attach` の画面やスマホで会話を開いたままなどの理由で、Codex が指定した権限を適用しなかった時は、記録を変えずに失敗します。ほかの接続を閉じてから、もう一度実行してください。`sc cmd` も、会話の権限が記録より広い時は送らずに失敗します。
+
+Claude Code のセッションでは、`sc kill`・`sc killall`・`sc suspend` は許可の確認や質問のダイアログに答えません。`/exit` を送るのは、キーが入力欄に入ると画面で確かめられた時だけです。確かめられない時はダイアログに答えないまま、最長 12 秒待ってからプロセスを止めます。許可を待っていたコマンドは実行されず、会話は `sc restart` や `sc resume` でその続きから再開できます。`sc archive --apply` は、選択を待っているセッションを飛ばします。
+
+Claude Code のセッションで、`sc new` と `sc cmd` が代わりに Yes と答える確認は、フォルダの信頼の確認（「Trust this folder?」、以前の版では「Is this a project you created or one you trust?」）だけです。確認の画面そのものが出ている時だけ答え、会話の中に同じ文があるだけでは答えません。
+
+Claude Code のセッションでは、`sc cmd` は選択ダイアログが出ていない時だけ Enter を押します。Enter の再送と本文の消去は、本文が入力欄に残っていると画面で確かめられた時だけ行います。Enter を押す前にダイアログが開いた時は、自分が入れた本文だけを消し、ダイアログには答えずにエラーで終了します。画面を見分けられない時はキーを送らず、エラーで終了します。その時は本文が入力欄に残ることがあります。`sc attach` で画面を確認してください。
+
+`sc select 名前 番号` は、開いているダイアログ1つにだけ答えます。矢印キーで選択位置を動かし、目的の番号へ移ったことを画面で確かめてから Enter を1回押します。途中でほかの端末が答えるなどして別のダイアログに変わった時は、以後のキーを送らずエラーで終了します。続けて別のダイアログが開いた時は、そのことを表示し、答えません。入力欄に未送信の文がある間は、キーがダイアログではなくその文に入ります。そのため `sc select`・`sc clear-draft`・`sc cmd` は何も送らずエラーで終了します。先に `sc attach` で、その文を送るか消してください。`sc cmd` が入れた本文の上にダイアログが開いた時は、Enter を送らず、入力欄が自分の本文のままだと確かめられた時だけ消します。「[Pasted text #1 +59 lines]」のような折りたたみ表示は、見えている文と行数が本文の全体と合う時だけ自分の本文とみなします。
 
 `sc status` はセッションの状態を観察します。idle になったことや `sc cmd --wait` の時間が過ぎたことだけでは、仕事の成功を証明できません。回答と成果物を確認してください。JSON で完了結果を受け取りたいときは `sc run` / `sc result` を使います。
 
@@ -289,7 +337,20 @@ Muse のように公開 URL が必要で Bearer ヘッダーに対応する信�
 - Gemini の画面なし実行（`sc run gemini`）には、Gemini CLI の認証方法の設定が必要です。たとえば `GEMINI_API_KEY` などの環境変数、または `~/.gemini/settings.json` で設定します。
 - Gemini の対話セッション（`sc new <名前> --agent gemini`）では、認証方法の選択も必要です。環境変数だけでは Gemini CLI が認証方法の選択画面で止まり、`sc new` が時間切れになります。API キーを使う場合は、`~/.gemini/settings.json` に `{"security": {"auth": {"selectedType": "gemini-api-key"}}}` を書きます。
 - 権限は CLI ごとに異なります。`sc new --agent codex` の既定は workspace-write で、`--auto` は danger-full-access に変わります。`sc run codex` の既定は read-only で、`--auto` は workspace-write に変わります。`sc run gemini` の既定は plan モードで、`--auto` は yolo モードです。`sc new --agent gemini` は既定の権限モードを Gemini に任せ、`--auto` は yolo モードです。Claude・Antigravity の `--auto` は権限確認を省略します。
-- 切り離した仕事には、対応版の spawner の常駐が必要です。古い spawner は実行依頼を拒否することがあります。
+- `--auto` は指定した Git リポジトリの HEAD から、隣接する新しい detached worktree を作って起動します。未コミットの変更や未追跡ファイルはコピーされません。作成できない場合は起動せず、作成した worktree は作業結果として残ります。`sc run` の結果には `worktree` が含まれます。`sc run` の終了時に、未コミットの変更、未追跡ファイル（ignore 対象も含む）、新しいコミット、ブランチの切り替えのどれも無い worktree は削除し、`worktree` は `null` になります。対話セッションの worktree は、エージェントが動いた後は削除しません。新規起動時の `--auto` と既存セッションの resume、または `--add-dir` は併用できません。これは実行場所の分離であり、他のパスへのアクセスを禁止する sandbox ではありません。サブモジュールを指定した時は、最も外側の親リポジトリの隣に作ります。エージェントが動く前に起動が失敗した時は、使われなかった worktree を片付けます。変更・未追跡・除外対象のファイルや新しいコミットがある物、ブランチを切り替えた物は残します。どちらの場合も、`skip-worktree` か `assume-unchanged` の印が付いたファイルがある worktree（sparse checkout も含む）は、変更の有無を確認できないため残します。初期化していないサブモジュールのフォルダに何かある時も、Git が報告しないため残します。worktree 内のフォルダを、別の `sc run`（待っている物も終わった物も含む）や、待っているか起動中の `sc new` に渡した記録がある時、または sc が記録したセッション（終了した物も含む）の作業フォルダか `--add-dir` のフォルダになっている時も残し、結果の `worktree` に場所を示します。`sc new` が起動した後に登録できなかったセッションも同じ扱いです。それらの記録を一覧できない時・読めない時・記録にフォルダが無い時も残します。後でその仕事が終わっても、自動では削除しません。worktree の reflog が消されている時も、離れたコミットの有無を確認できないため残します。`sc new` は checkout（フックを含む）を 300 秒で打ち切ります。`WK_AUTO_CHECKOUT_TIMEOUT_SEC` で変更できます。
+- 対話セッションの worktree と、`sc run` で変更が残った worktree は、仕事が終わっても自動では消えません。成果を保存し、セッションを終了してから削除します。
+
+  ```sh
+  git -C /path/to/repo worktree list
+  git -C /path/to/repo-wk-auto-ID status
+  git -C /path/to/repo-wk-auto-ID switch -c my-result
+  git -C /path/to/repo-wk-auto-ID add FILE
+  git -C /path/to/repo-wk-auto-ID commit
+  git -C /path/to/repo worktree remove /path/to/repo-wk-auto-ID
+  ```
+
+  ブランチとコミットは元のリポジトリに残ります。detached のままコミットしてブランチを作らずに消すと、そのコミットを失うことがあります。`git worktree remove` は、変更や未追跡のファイルがあると拒否しますが、除外対象（.gitignore）のファイルは消します。残りの変更を捨てる時だけ `--force` を付けてください。
+- 切り離した仕事には、対応版の spawner の常駐が必要です。古い spawner は実行依頼を拒否することがあります。sc の更新後に再起動してください。
 - 依頼文・生の出力・エラー・結果は `~/.local/share/wk-spawn/runs/` に保存します。ローカルに記録することは、各社 CLI がタスクのデータをサービスへ送信しないという意味ではありません。
 
 ## Claude Code 単体に何が加わるか

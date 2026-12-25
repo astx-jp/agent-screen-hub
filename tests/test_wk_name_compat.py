@@ -33,7 +33,7 @@ class NameCompatibilityTests(unittest.TestCase):
         self.pointer = self.ledger / "recover.sid"
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("WK_", "CLAUDE_"))
-                    and key not in ("BASH_ENV", "SCREENDIR")}
+                    and key not in ("BASH_ENV", "SCREENDIR", "SC_CONF_FILE")}
         # WK_* を上で落とすため、run-all.sh の WK_SCRATCH_CLEANUP=0 もここで明示し直す。
         # wk new は scratch 掃除を切り離して起動し、親の終了後も一時 HOME 配下へ書き得る
         # (ロック・完了印・python の pyc キャッシュ)。全件実行で後片付けが

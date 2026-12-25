@@ -31,7 +31,7 @@ class UsageTests(unittest.TestCase):
         self.sid_dir.mkdir(parents=True)
         self.now = datetime.now(timezone.utc)
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith("WK_") and key != "CLAUDE_CONFIG_DIR"}
+                    if not key.startswith("WK_") and key not in ("CLAUDE_CONFIG_DIR", "SC_CONF_FILE")}
         self.env["HOME"] = str(self.home)
 
     def record(self, name, config, *, binding=False):

@@ -10,7 +10,7 @@
 #     and log via wk_log_unconfirmed_cmd, without ever pasting anything.
 set -euo pipefail
 # Hermetic: wk sessions export WK_* (WK_PROJECTS_CONF, WK_SCREEN, ...); never inherit them.
-while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep '^WK_' || true)
+while IFS= read -r _v; do unset "$_v"; done < <(compgen -e | grep -E '^(WK_|SC_CONF_FILE$)' || true)
 export WK_SCRATCH_CLEANUP=0  # tests never sweep the real temp root (wk_scratch.py cleanup)
 
 # See test_wk_force.sh for why this must be neutralized: a wk-managed session
@@ -26,6 +26,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/wk-cmd-draft-probe.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 # wk が作る scratchpad も実環境へ漏らさずテスト用 TMP 内に閉じる。
 export WK_SCRATCH_ROOT="$TMP/scratch"
+export WK_TMP_DIR="$TMP/wk"
 
 HOME_DIR="$TMP/home"
 PROJECT="$TMP/project"
@@ -80,9 +81,9 @@ case "$action" in
       content="$(cat "$FAKE_COMPOSER_BUF")"
     fi
     if [ -n "$content" ]; then
-      printf '──── test ────\n❯ %s\n────────────────\n' "$content" > "$output"
+      printf '──── test ────\n❯\302\240%s\n────────────────\n' "$content" > "$output"
     else
-      printf '──── test ────\n❯\n────────────────\n' > "$output"
+      printf '──── test ────\n❯\302\240\n────────────────\n' > "$output"
     fi
     ;;
   stuff)

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import re
 import unittest
 from unittest import mock
 
@@ -226,6 +227,25 @@ class RecordedScreenTests(unittest.TestCase):
         for screen in ("empty-auto", "permission-below-numbered-message", "long-text-tail"):
             with self.subTest(quoted_above=screen):
                 self.assertEqual("NONE", wk_status.trust_state([*yes, *self.lines(screen)]))
+
+    def test_onboarding_question(self) -> None:
+        question = [" Teach auto mode about your environment?", " Takes about a minute.", ""]
+        footer = ["", " Enter to confirm · Esc to cancel"]
+        for options, expected in (
+            ([" ❯ 1. Yes", "   2. Not now", "   3. Don't show again"], "2"),
+            (["   1. Yes", " ❯ 2. Not now", "   3. Don't show again"], "SELECTED"),
+            ([" ❯ 1. Yes", "   2. No"], "NONE"),
+        ):
+            with self.subTest(options=options):
+                dialog = [*question, *options, *footer]
+                self.assertEqual(expected, wk_status.onboarding_state(dialog))
+                self.assertEqual("NONE", wk_status.onboarding_state([*dialog, *self.lines("empty-auto")]))
+        # While the composer holds a draft, a digit goes into the draft and not to the options.
+        over = [line.replace("青", "Not now") for line in self.lines("question-over-draft")]
+        first = next(i for i, line in enumerate(over) if re.match(r"\s*(❯\s*)?1\. ", line))
+        over.insert(first, question[0])
+        self.assertTrue(wk_status.parse_choice(over)["over_draft"])
+        self.assertEqual("NONE", wk_status.onboarding_state(over))
 
     def test_earlier_trust_prompt(self) -> None:
         question = " Quick safety check: Is this a project you created or one you trust? (Like your"

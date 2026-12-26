@@ -24,7 +24,7 @@ if [ "${1:-}" = -ls ]; then
   exit 0
 fi
 case "$*" in
-  *hardcopy*) printf '────────────────\n❯\302\240\n────────────────\n' > "${!#}" ;;
+  *hardcopy*) printf '────────────────\n❯\302\240%s\n────────────────\n' "$(cat "$FAKE_ALIVE.paste" 2>/dev/null)" > "${!#}" ;;
   *readreg*) cp "${!#}" "$FAKE_ALIVE.paste" ;;
   *stuff*)
     if [ "${!#}" = $'\r' ] && [ -f "$FAKE_ALIVE.paste" ]; then

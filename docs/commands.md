@@ -211,6 +211,48 @@ sc result "$codex_id" "$agy_id" --wait 300
 Submission (`queued`) and a successful spawner launch do not mean the task has finished.
 The caller decides how to combine the answers; each conversation stays with its vendor.
 
+### Review weekly requests with sc stats
+
+```sh
+sc stats
+sc stats --week 2026-12-23
+sc stats --week 2026-12-23 --weeks 5 --json
+```
+
+The default shows five weeks through the current week, oldest first. The second example shows
+the week starting December 21. The third shows five weeks ending with that week. Use a valid
+YYYY-MM-DD for `--week` and 1–52 for `--weeks`. Future weeks are rejected. Weeks start at
+Monday 00:00 JST (UTC+09:00) and exclude the following Monday. The current week runs through startup time.
+
+The command reads `runs` under `WK_SPAWN_BASE` (default `~/.local/share/wk-spawn` when empty or unset)
+without writing to the store. Each run ID counts once. The modification time of `request.json`
+estimates the request week. Copies and edits can shift it. Late results update the original
+week on the next scan. An empty week means this store has no matching requests.
+
+- The denominator for the OK rate is **all requests**. With 20 requests, 18 results and 13 OK,
+  the rate is 65.0%. Missing results can mean pending work or a launch failure. They make the
+  rate provisional. Invalid results count separately. Median seconds cover timed OK runs only,
+  including verification and repairs.
+- Requests with verification fall into first pass, pass after repair, failed (including the
+  reported subset ending in `hold`), or other/unresolved. An unverified OK contributes no pass.
+  A pass covers only the specified check.
+- Token counts include recorded usage from non-OK runs. Verified runs use only `usage_total`.
+  Each column shows runs with a value over requests, including runs with incomplete coverage.
+  Per-model usage recorded by Gemini CLI is not aggregated and shows a dash.
+  A dash means no measurement, distinct from a measured zero. CLIs account for cache differently.
+  These figures do not measure charges or quota consumption.
+
+In `--json` (v1), each week's `total`, `agents`, and `groups` (agent × auto × verify) summarize
+the same requests. Do not add them together. Unknown group flags and undefined rates, medians
+and sums are `null`. The `ok_rate` range is 0–1 and `ok_duration_s.median` is in seconds.
+Each column under `tokens` has a `sum` and sample count `n`. The `paired_n` count covers runs
+with both input and output.
+Check `diagnostics.store` for store-wide counts such as `no_store` and `orphan_result`,
+and `diagnostics.period` for issues within the selected weeks. The reader skips symlinks
+and special files and limits each JSON file to 16 MiB. Corrupt or skipped records trigger a
+warning on stderr and `partial=true` alongside the available data. A successful report exits
+0 even if tasks failed. Exit 1 means aggregation failed and 2 means invalid arguments.
+
 ## Multiple accounts
 
 If your usual Claude Code login uses `~/.claude`, you can keep it there and use a separate directory for your
@@ -306,8 +348,8 @@ Claude Code `/rename NEW`. The running process keeps its original environment. R
 `NEW` to update its status reporting.
 
 `sc kill`, `sc killall`, and `sc suspend` never answer a permission prompt or a question in a Claude Code session.
-They send `/exit` only when the screen shows that keys go to the composer. Otherwise they leave the prompt unanswered,
-wait up to 12 seconds, and stop the process. A command that was waiting for permission does not run, and `sc restart`
+They send `/exit` only when the screen shows that keys go to the composer and that it holds no draft. Otherwise they
+leave the prompt unanswered and the draft unsent, wait up to 12 seconds, and stop the process. A command that was waiting for permission does not run, and `sc restart`
 or `sc resume` continues the conversation from there. `sc archive --apply` skips a session that is waiting for a
 choice.
 

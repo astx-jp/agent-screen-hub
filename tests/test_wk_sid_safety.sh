@@ -66,6 +66,10 @@ trust() { # $1=mode: the recorded screen, or the earlier wording with Yes first
     *) sed -e "s/^ ❯ No, exit/ $mark1 No, exit/" -e "s/^   Yes, I trust/ $mark2 Yes, I trust/" "$SCREENS/trust.txt" ;;
   esac
 }
+onboarding() { # the auto-mode question: labels as noted on 2026-08-25, layout assumed
+  local m1='❯' m2=' '; [ "$(<"$D/cur")" = 1 ] || { m1=' '; m2='❯'; }
+  printf '\n────────────────\n Teach auto mode about your environment?\n Takes about a minute.\n\n %s 1. Yes\n %s 2. Not now\n   3. Don\047t show again\n\n Enter to confirm · Esc to cancel\n' "$m1" "$m2"
+}
 HINT=' tab to amend · ctrl+x r to report unwanted prompt · esc to cancel'
 dialog() { # as recorded in tests/fixtures/screens: without a cursor and above the composer while that holds text
   local i=0 label cursor
@@ -82,6 +86,13 @@ dialog() { # as recorded in tests/fixtures/screens: without a cursor and above t
 }
 case "$2" in
   hardcopy)
+    [ ! -e "$D/stale-after-paste" ] || [ "$(<"$D/buf")" != /exit/exit ] || exit 0
+    if [ "$(<"$D/buf")" = /exit ]; then
+      [ ! -e "$D/glitch-after-exit" ] || { mv "$D/glitch-after-exit" "$D/glitch"; echo x >> "$D/keys"; }
+      # Another person replaces the text after it was shown once; the next capture shows theirs.
+      [ ! -e "$D/swapped" ] || printf 'other text' > "$D/buf"
+      [ ! -e "$D/swap-after-exit" ] || mv "$D/swap-after-exit" "$D/swapped"
+    fi
     # After a key was sent: the next N captures fail, are blank, or show a half-drawn dialog.
     if [ -s "$D/keys" ] && [ -s "$D/glitch" ]; then
       read -r kind left < "$D/glitch"
@@ -97,6 +108,7 @@ case "$2" in
     fi
     case "$mode" in
       trust) printf 'Is this a project you created or one you trust?\n ❯ Yes, I trust this folder\n  No, exit\n' ;;
+      onboarding*) onboarding; [ ! -e "$D/late" ] || mv "$D/late" "$D/cur" ;;
       trust-*) trust "$mode"; [ ! -e "$D/late" ] || mv "$D/late" "$D/cur" ;;
       dialog*) dialog ;;
       listed) composer $'⏺ Next steps\n  1. Run the tests\n  2. Commit' ;;
@@ -124,6 +136,10 @@ case "$2" in
           dialog-exits) echo 0 > "$D/alive"; echo 'fail 999' > "$D/glitch" ;;
           *) echo listed > "$D/mode" ;;
         esac ;;
+      onboarding:[1-9]) echo "$k" >> "$D/chosen"; echo idle > "$D/mode" ;;  # a digit confirms at once
+      onboarding-moves:[1-9]) echo "$k" > "$D/late" ;;  # a digit only moves the cursor, drawn late
+      onboarding*:$'\r') cat "$D/cur" >> "$D/chosen"; echo idle > "$D/mode" ;;
+      onboarding*) ;;
       trust-stuck:$'\033['[AB]) ;;
       trust-late:$'\033[A') echo 1 > "$D/late" ;;  # drawn only after the next capture
       trust-late:$'\033[B') echo 2 > "$D/late" ;;
@@ -235,7 +251,7 @@ for mode in trust-new trust-late trust-old trust-old-no; do
 done
 # 画面の読み取りに一度失敗しても、読み直せれば進む。screen のエラー文を判定に混ぜない。
 for n in 1 2 3; do
-  reset idle; echo x > "$FB/keys"; echo "fail $n" > "$FB/glitch"; run kill demo
+  reset idle; spawn_tree; echo x > "$FB/keys"; echo "fail $n" > "$FB/glitch"; run kill demo
   [ "$(cat "$FB/sent" 2>/dev/null)" = /exit ] || fail "kill gave up after $n failed captures"
 done
 pass "one failed capture does not stop the input check"
@@ -254,6 +270,43 @@ for text in 'Trust this folder?' 'Is this a project you created or one you trust
   done
 done
 pass "a quoted trust prompt is not answered"
+
+# --- the auto-mode question ---
+for mode in onboarding onboarding-moves; do
+  reset "$mode"; : > "$FB/chosen"; run cmd demo hello --wait 0
+  [ "$(cat "$FB/chosen")" = 2 ] || fail "$mode was answered with [$(cat "$FB/chosen")]"
+  [ "$(<"$FB/sent")" = hello ] || fail "$mode: sent [$(cat "$FB/sent")]"
+done
+pass "the auto-mode question is answered with Not now, and nothing else is sent"
+
+for draft in '' 'my draft'; do
+  reset idle; printf '%s' "$draft" > "$FB/buf"
+  printf ' Teach auto mode about your environment?\n\n ❯ 1. Yes\n   2. Not now\n\n Enter to confirm · Esc to cancel\n' > "$FB/history"
+  run cmd demo hello --wait 0
+  if [ -z "$draft" ]; then [ "$(<"$FB/sent")" = hello ] || fail "sent [$(cat "$FB/sent")] below a quoted question"
+  else [ ! -s "$FB/sent" ] && [ "$(<"$FB/buf")" = "$draft" ] || fail "draft: sent [$(cat "$FB/sent")], left [$(cat "$FB/buf")]"; fi
+done
+pass "a quoted auto-mode question is not answered"
+
+# 強制終了に回る試験は、実在する他のプロセスに届かないよう spawn_tree の番号を使う。
+reset idle; spawn_tree; printf 'my draft' > "$FB/buf"; run kill demo
+[ ! -s "$FB/sent" ] || fail "kill sent [$(cat "$FB/sent")]"
+[ "$(<"$FB/alive")" = 0 ] || fail "kill left a session with a draft running"
+pass "kill does not send a draft"
+
+# 確かめた後に別の人が入力欄を書き換えても、その文を送らない。
+reset idle; spawn_tree; echo 1 > "$FB/swap-after-exit"; run kill demo
+! grep -q 'other text' "$FB/sent" || fail "kill sent [$(cat "$FB/sent")]"
+pass "kill sends Enter on the screen it checked"
+
+reset idle; spawn_tree; echo 'fail 1' > "$FB/glitch-after-exit"; run kill demo
+[ "$(cat "$FB/sent")" = /exit ] || fail "one failed capture after /exit: sent [$(cat "$FB/sent")]"
+pass "one failed capture after /exit does not end in a hard kill"
+
+# 読み取りが成功を返しても画面を書き出さない時に、前の画面の /exit を今の画面と読まない。
+reset idle; spawn_tree; printf /exit > "$FB/buf"; touch "$FB/stale-after-paste"; run kill demo
+[ ! -s "$FB/sent" ] || fail "kill trusted a stale capture and sent [$(cat "$FB/sent")]"
+pass "kill does not read an old capture as the current screen"
 
 # select: 矢印キーが効かなかった時、既定の選択肢を Enter で確定しない。
 reset dialog-stuck; run select demo 3

@@ -30,7 +30,7 @@ case "$cmd" in
     case "$mode" in
       panel) printf '✻ Bug report drafted: x\n1 to review · 2 to send · 0 to dismiss · +%s more queued\n · %s feedback drafts\n' "$((q-1))" "$q" > "$3" ;;
       confirm) printf 'Turn off Claude-drafted feedback?\n0 to turn off · Esc to keep\n' > "$3" ;;
-      *) printf '────────────────\n❯\302\240\n────────────────\n' > "$3" ;;
+      *) printf '────────────────\n❯\302\240%s\n────────────────\n' "$(cat "$D/pasted" 2>/dev/null)" > "$3" ;;
     esac ;;
   stuff)
     k="$3"; printf '%q\n' "$k" >> "$D/keys"

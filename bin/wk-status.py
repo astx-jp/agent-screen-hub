@@ -449,6 +449,7 @@ def key_focus(lines: list[str]) -> str:
     return "composer" if find_composer(lines) or shows_composer_end(lines) else "unknown"
 
 
+ONBOARDING_QUESTION_RE = re.compile(r"^\s*Teach auto mode about your environment\?\s*$")
 TRUST_QUESTION_RE = re.compile(
     r"^\s*Trust this folder\?\s*$|Is this a project you created or one you trust\?"
 )
@@ -481,6 +482,21 @@ def trust_state(lines: list[str]) -> str:
 
 # "↑ 1 more", shown where options do not fit on the screen.
 MORE_ROWS_RE = re.compile(r"[↑↓] \d+ more\b")
+
+
+def onboarding_state(lines: list[str]) -> str:
+    """The auto-mode question: the number of "Not now", SELECTED when it is under the cursor, or NONE.
+
+    parse_choice keeps out the same words in a conversation, and the label another dialog below them.
+    """
+    choice = parse_choice(lines)
+    # Over a draft, keys go to the composer and not to the options.
+    if not choice or choice.get("over_draft") or not any(ONBOARDING_QUESTION_RE.match(line) for line in lines):
+        return "NONE"
+    number = next((o["number"] for o in choice["options"] if o["label"] == "Not now"), None)
+    if number is None:
+        return "NONE"
+    return "SELECTED" if choice["selected"] == number else str(number)
 
 
 def select_state(lines: list[str]) -> str:
@@ -1208,6 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tui-focus", action="store_true")
     parser.add_argument("--tui-select", action="store_true")
     parser.add_argument("--tui-trust", action="store_true")
+    parser.add_argument("--tui-onboarding", action="store_true")
     parser.add_argument("--pretty", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1238,7 +1255,8 @@ def main(argv: list[str] | None = None) -> int:
             ))
             return 0
         for wanted, judge in (
-            (args.tui_focus, key_focus), (args.tui_select, select_state), (args.tui_trust, trust_state)
+            (args.tui_focus, key_focus), (args.tui_select, select_state), (args.tui_trust, trust_state),
+            (args.tui_onboarding, onboarding_state)
         ):
             if wanted:
                 print(judge(clean_lines(viewport)))

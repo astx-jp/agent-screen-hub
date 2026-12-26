@@ -12,6 +12,7 @@
 #       変更もコミットも無い worktree は終了時に消える。詳しくは sc run --help
 #     --verify tests/verify.sh --verify-baseline FILE --verify-base COMMIT [--verify-fix ID ...]
 #   sc result <id...> [--wait N]  実行結果を JSON 配列で取得
+#   sc stats [--week YYYY-MM-DD] [--weeks N] [--json]  sc run の依頼週別集計（JST、既定5週）
 #   sc scan [--apply]    $WK_PROJECTS_BASE直下の未登録dirを表示(--apply時のみprojects.confへ追記)
 #   sc archive [--apply [--no-summary] [--force] <name> [name...]|--list|--show <name>]  非活動セッションの要約保存・終了・記録閲覧
 #                         WK_ARCHIVE_IDLE_DAYS(既定7)=idle判定日数、
@@ -134,6 +135,10 @@ esac
 wk_load_hub_config
 case "${1:-}" in new|run) wk_sandbox_preflight || exit 1 ;; esac
 [ -z "${WK_SPAWN_BASE:-}" ] || export WK_SPAWN_BASE
+if [ "${1:-}" = stats ]; then
+  shift
+  exec "$(wk_python3)" -B "$WK_SCRIPT_DIR/sc-stats.py" "$@"
+fi
 WK_CONF_DIR="${WK_CONF_DIR:-$HOME/.config/sc}"
 
 PFX="wk-"
@@ -321,7 +326,7 @@ wk_dir_matches_allowed() { # $1=絶対パス $2=カンマ区切りglob -> 0(一�
 WK_KNOWN_DIALOGS=(
   'Is this a project you created or one you trust\?|TRUST_YES|folder trust dialog(初回起動時。既定カーソル位置に関わらず"Yes, I trust this folder"を選ぶ。2026-09-04修正)'
   'Trust this folder\?|TRUST_YES|folder trust dialog(同上。Claude Code 2.1.358 の文言)'
-  'Teach auto mode about your environment\?|2|auto-mode onboarding dialog(タスク完了直後などに出うる。既定は"1. Yes"だが、wkは無人運用が前提のため設定変更を避け"2. Not now"を選ぶ。2026-08-25実機確認済み)'
+  'Teach auto mode about your environment\?|NOT_NOW|auto-mode onboarding dialog(タスク完了直後などに出うる。既定は"1. Yes"だが、wkは無人運用が前提のため設定変更を避け"2. Not now"を選ぶ。2026-08-25実機確認済み)'
   # TODO(未確認・実機調査待ち): --resume で長い会話を復元した際に compact を促される
   # ケースがあるか。2026-08-25時点、小さな会話でのresumeでは何も出ないことのみ確認済み
   # (ブロッキングダイアログでは無かった)。長大な会話(auto-compact閾値近辺)での実機確認が
@@ -368,6 +373,29 @@ wk_answer_trust_dialog() { # $1=exact screen id $2=hardcopy path $3=observe|resp
   "$SCREEN" -S "$1" -p 0 -X stuff "$(printf '\r')"
 }
 
+# 質問の文言は会話にも出る。確認の画面だと wk-status.py が見分けた時だけ "Not now" の番号を送る。
+# 番号だけで確定する画面では、続けて Enter を送ると次の入力欄やダイアログに届くので、
+# 画面が残り、"Not now" が選ばれている時だけ Enter を送る。
+wk_answer_onboarding_dialog() { # 引数と戻り値は wk_answer_trust_dialog と同じ
+  local state
+  state=$(python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$2" --tui-onboarding) || return 2
+  [ "$state" != NONE ] || return 1
+  [ "$3" != observe ] || return 0
+  if [ "$state" != SELECTED ]; then
+    "$SCREEN" -S "$1" -p 0 -X stuff "$state"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 0.3
+      : > "$2"  # 前回の画面を今の画面として読まない
+      "$SCREEN" -S "$1" -p 0 -X redisplay >/dev/null 2>&1
+      "$SCREEN" -S "$1" -p 0 -X hardcopy "$2" >/dev/null 2>&1 || continue
+      state=$(python3 "$WK_SCRIPT_DIR/wk-status.py" --capture "$2" --tui-onboarding) || return 2
+      case "$state" in NONE) return 0 ;; SELECTED) break ;; esac
+    done
+    [ "$state" = SELECTED ] || return 2
+  fi
+  "$SCREEN" -S "$1" -p 0 -X stuff "$(printf '\r')"
+}
+
 wk_check_known_dialog() { # $1=exact screen id [$2=observe(キーを送らず検知だけ)] -> 0:説明を出力 / 1:無し / 2:観測失敗
   local S="$1" mode="${2:-respond}" CAP entry pattern response desc matched=""
   CAP=$(wk_mktemp wk-dialog) || return 2
@@ -380,22 +408,15 @@ wk_check_known_dialog() { # $1=exact screen id [$2=observe(キーを送らず検
   for entry in "${WK_KNOWN_DIALOGS[@]}"; do
     IFS='|' read -r pattern response desc <<<"$entry"
     if LC_ALL=C grep -aqE "$pattern" "$CAP"; then
-      if [ "$response" = TRUST_YES ]; then
-        wk_answer_trust_dialog "$S" "$CAP" "$mode"
-        case $? in
-          0) matched="$desc"; break ;;
-          1) continue ;;
-          *) rm -f "$CAP"; return 2 ;;
-        esac
-      fi
-      matched="$desc"
-      [ "$mode" != observe ] || break
       case "$response" in
-        ENTER) "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\r')" ;;
-        [0-9]*) "$SCREEN" -S "$S" -p 0 -X stuff "$response"; sleep 0.3
-                "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\r')" ;;
+        TRUST_YES) wk_answer_trust_dialog "$S" "$CAP" "$mode" ;;
+        NOT_NOW) wk_answer_onboarding_dialog "$S" "$CAP" "$mode" ;;
       esac
-      break
+      case $? in
+        0) matched="$desc"; break ;;
+        1) continue ;;
+        *) rm -f "$CAP"; return 2 ;;
+      esac
     fi
   done
   rm -f "$CAP"
@@ -598,7 +619,7 @@ wk_send_exit() { # $1=exact screen id (例 "12345.wk-foo")
   # ダイアログへ /exit と Enter を送ると、選ばれている選択肢(許可ダイアログなら 1. Yes)を確定する。
   # キーが入力欄に入ると確かめられない時は何も送らない。呼び出し元の hard kill が答えずに終了させ、
   # 会話は中断した所から再開できる(2026-12-25、2.1.358 で確認)。
-  local S="$1" f cap rc=1
+  local S="$1" f cap state rc=1
   cap=$(wk_mktemp wk-exit-cap) || return 2
   f=$(wk_mktemp wk-paste) || { rm -f "$cap"; return 2; }
   if [ "$(wk_key_focus "$S" "$cap")" = composer ]; then
@@ -606,7 +627,19 @@ wk_send_exit() { # $1=exact screen id (例 "12345.wk-foo")
     "$SCREEN" -S "$S" -p 0 -X readreg p "$f"
     "$SCREEN" -S "$S" -p 0 -X paste p
     sleep 0.6
-    wk_cmd_submit "$S" "$cap" && rc=0
+    # 下書きがあると /exit はその後ろにつながる。入力欄が /exit だけの時に限って Enter を送る。
+    # 貼る前に空かどうかを見ないのは、入力の提案と下書きを画面では区別できないため。
+    for _ in 1 2 3 4 5; do
+      : > "$cap"  # 前回の画面を今の画面として読まない
+      state=$(wk_cmd_input_state "$S" "$cap" /exit)
+      case "$state" in EMPTY|UNKNOWN) sleep 0.2 ;; *) break ;; esac
+    done
+    # MATCH は、同じ画面にダイアログが無いことも含む。確かめた後に画面を読み直さず、すぐに送る。
+    if [ "$state" = MATCH ]; then
+      "$SCREEN" -S "$S" -p 0 -X stuff "$(printf '\r')" && rc=0
+    elif [ "$state" != ENDED ]; then
+      echo "NOTE: 入力欄に下書きがあるか、/exit だけが入ったと確かめられないため、Enter を送りません -> $S" >&2
+    fi
   elif wk_session_alive "$S"; then
     echo "NOTE: 選択ダイアログが開いているか、画面を読めないため、/exit を送りません（ダイアログには答えません） -> $S" >&2
   fi
@@ -807,8 +840,8 @@ wk_hard_kill() { # $1=exact screen id -> 0:screen/子孫/--name 残存なし 1:�
 WK_OWN_PASTE=""  # 貼り付けた直後に見えた、折りたたみを含む入力欄の表示全体(wk_cmd_record_paste)
 wk_cmd_input_state() { # $1=exact screen id $2=hardcopy path $3=期待本文(optional)
   local S="$1" cap="$2" expected="${3:-}"
-  "$SCREEN" -S "$S" -p 0 -X redisplay 2>/dev/null
-  "$SCREEN" -S "$S" -p 0 -X hardcopy "$cap" 2>/dev/null || {
+  "$SCREEN" -S "$S" -p 0 -X redisplay >/dev/null 2>&1
+  "$SCREEN" -S "$S" -p 0 -X hardcopy "$cap" >/dev/null 2>&1 || {
     if wk_session_alive "$S"; then echo UNKNOWN; else echo ENDED; fi
     return
   }
